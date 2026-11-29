@@ -2449,7 +2449,7 @@ export class FulfillmentService {
   public static async initiateFulfillment(
     orderInput: Order,
     bot: Telegraf | null | undefined,
-    options?: { allowStaleTakeover?: boolean },
+    options?: { allowStaleTakeover?: boolean; allowManualRetryAttempt?: boolean },
   ): Promise<Order> {
     const idempotencyKey =
       orderInput.fulfillmentIdempotencyKey || `fulfill_${orderInput.orderId}`;
@@ -2586,7 +2586,7 @@ export class FulfillmentService {
       }
 
       const prevAttempts = current.fulfillmentAttempts ?? 0;
-      if (prevAttempts >= this.MAX_FULFILLMENT_ATTEMPTS) {
+      if (prevAttempts >= this.MAX_FULFILLMENT_ATTEMPTS && !options?.allowManualRetryAttempt) {
         const exhaustedOrder: Order = {
           ...current,
           fulfillmentStatus: 'failed',
@@ -2839,7 +2839,10 @@ export class FulfillmentService {
         (error as { retryable?: boolean })?.retryable === false;
       const nowMs = Date.now();
       const nowIso = new Date(nowMs).toISOString();
-      const canRetry = !isNonRetryable && attempt < this.MAX_FULFILLMENT_ATTEMPTS;
+      const maxAllowedAttempts = options?.allowManualRetryAttempt
+        ? Math.max(this.MAX_FULFILLMENT_ATTEMPTS, attempt)
+        : this.MAX_FULFILLMENT_ATTEMPTS;
+      const canRetry = !isNonRetryable && attempt < maxAllowedAttempts;
       let delayMs = this.baseRetryDelayMs * Math.pow(2, Math.max(0, attempt - 1));
       if (
         error instanceof MyStarsRateLimitError &&
@@ -2852,7 +2855,9 @@ export class FulfillmentService {
       const isAmbiguousCreateError =
         activeAdapter instanceof MyStarsFulfillmentAdapter &&
         !claimedOrder.mystarsOrderId &&
-        (error instanceof MyStarsTransportError ||
+        (wasAmbiguousBeforeClaim ||
+          Boolean(claimedOrder.mystarsAmbiguousPostAt) ||
+          error instanceof MyStarsTransportError ||
           (error instanceof MyStarsApiError && error.httpStatus >= 500));
 
       const failedOrder = await firestoreRepo.runTransaction<Order>(async (tx) => {
@@ -2867,6 +2872,10 @@ export class FulfillmentService {
           return latest;
         }
         const resolvedMystarsId = claimedOrder.mystarsOrderId || latest.mystarsOrderId;
+        const resolvedAmbiguousPostAt =
+          latest.mystarsAmbiguousPostAt ||
+          claimedOrder.mystarsAmbiguousPostAt ||
+          (isAmbiguousCreateError ? nowIso : undefined);
         const failed: Order = {
           ...latest,
           ...(resolvedMystarsId ? { mystarsOrderId: resolvedMystarsId } : {}),
@@ -2880,10 +2889,13 @@ export class FulfillmentService {
           ...(isAmbiguousCreateError && !resolvedMystarsId
             ? {
                 mystarsCreateInFlight: true,
-                mystarsAmbiguousPostAt: latest.mystarsAmbiguousPostAt || nowIso,
+                mystarsAmbiguousPostAt: resolvedAmbiguousPostAt,
               }
             : {
                 mystarsCreateInFlight: false,
+                ...(resolvedAmbiguousPostAt && !resolvedMystarsId
+                  ? { mystarsAmbiguousPostAt: resolvedAmbiguousPostAt }
+                  : {}),
               }),
           fulfillmentNote: canRetry
             ? `Ошибка попытки выдачи #${attempt}: ${errMsg}. Запланирован повтор.`
@@ -4261,6 +4273,7 @@ export class FulfillmentService {
         }
 
         summary.polled += 1;
+        const hadUnknownStatusSeen = Boolean(latest.mystarsUnknownStatusSeen);
         const extStatus = await activeAdapter.checkExternalStatus(
           latest,
           latest.fulfillmentIdempotencyKey || `fulfill_${latest.orderId}`,
@@ -4284,7 +4297,7 @@ export class FulfillmentService {
         }
 
         // If MyStars returned an unknown status, send a one-time alert to admins
-        if (extStatus.unknownStatus && !latest.mystarsUnknownStatusSeen && bot) {
+        if (extStatus.unknownStatus && !hadUnknownStatusSeen && bot) {
           const refreshedForUnknown = (await OrderService.getOrderById(latest.orderId)) || latest;
           const { adminIds } = getEnvConfig();
           for (const adminId of adminIds) {
@@ -4823,5 +4836,323 @@ export class FulfillmentService {
     );
 
     return finalOrder;
+  }
+
+  /**
+   * Safely recovers or synchronizes a paid/stuck/failed order with MyStars FaaS v1
+   * without ever creating a duplicate MyStars order:
+   * 1. If already completed, ensures buyer notification and returns idempotently.
+   * 2. If `mystarsOrderId` already exists (or is retained in memory), checks `GET /v1/orders/{id}`
+   *    and completes or returns the order to `processing` for polling.
+   * 3. If `mystarsOrderId` is missing after a prior attempt (`mystarsCreateInFlight` or `fulfillmentAttempts > 0`),
+   *    First runs multi-page `reconcileAmbiguousCreateOrder` (`GET /v1/orders`).
+   *    - If found, links `mystarsOrderId` and checks `GET /v1/orders/{id}` (no duplicate `POST /v1/orders`).
+   *    - If ambiguous/incomplete, keeps the order quarantined against duplicates.
+   * 4. Only if confirmed `not_found` (or never attempted), resets retry locks and runs `initiateFulfillment`
+   *    with the deterministic `Idempotency-Key`.
+   */
+  /**
+   * Read-only MyStars reconciliation helper (`GET /v1/orders` and `GET /v1/orders/{id}`).
+   * Never sends `POST /v1/orders`, never charges MyStars balance, and never resets
+   * `fulfillmentAttempts`, `activePaymentId`, or external invoice references.
+   * Completes the order ONLY if MyStars confirms delivery (`delivered` / `completed`).
+   */
+  public static async reconcileOrderWithMyStars(params: {
+    orderId: string;
+    bot?: Telegraf | null;
+    adminTelegramId?: number;
+  }): Promise<{
+    order: Order;
+    action:
+      | 'already_completed'
+      | 'synced_completed'
+      | 'synced_processing'
+      | 'terminal_failure'
+      | 'quarantined_ambiguous'
+      | 'not_found_in_mystars'
+      | 'reinitiated';
+    message: string;
+  }> {
+    return this.recoverProblemOrder({
+      ...params,
+      reconcileOnly: true,
+    });
+  }
+
+  public static async recoverProblemOrder(params: {
+    orderId: string;
+    bot?: Telegraf | null;
+    adminTelegramId?: number;
+    reconcileOnly?: boolean;
+  }): Promise<{
+    order: Order;
+    action:
+      | 'already_completed'
+      | 'synced_completed'
+      | 'synced_processing'
+      | 'terminal_failure'
+      | 'quarantined_ambiguous'
+      | 'not_found_in_mystars'
+      | 'reinitiated';
+    message: string;
+  }> {
+    const existing = await firestoreRepo.getDoc<Order>('orders', params.orderId);
+    if (!existing) {
+      throw new Error(`Заказ #${params.orderId} не найден.`);
+    }
+
+    if (existing.fulfillmentStatus === 'completed') {
+      const notified = await this.ensureBuyerNotified(existing, params.bot);
+      return {
+        order: notified,
+        action: 'already_completed',
+        message: 'Заказ уже выполнен ранее (покупатель уведомлён).',
+      };
+    }
+
+    if (
+      existing.fulfillmentStatus === 'cancelled' ||
+      existing.fulfillmentStatus === 'refunded'
+    ) {
+      throw new Error(
+        `Заказ #${existing.orderId} находится в терминальном статусе (${existing.fulfillmentStatus}) и не подлежит автовыдаче.`,
+      );
+    }
+
+    if (
+      existing.paymentStatus !== 'paid' &&
+      existing.paymentStatus !== 'processing'
+    ) {
+      throw new Error(
+        `Заказ #${existing.orderId} не оплачен (статус оплаты: ${existing.paymentStatus}).`,
+      );
+    }
+
+    const hadLockedIdempotencyKey = Boolean(
+      existing.fulfillmentIdempotencyKey && existing.fulfillmentIdempotencyKey.trim(),
+    );
+    const hadAmbiguousPostAttempt = Boolean(
+      existing.mystarsCreateInFlight || existing.mystarsAmbiguousPostAt,
+    );
+    const idempotencyKey =
+      existing.fulfillmentIdempotencyKey || `fulfill_${existing.orderId}`;
+    const activeAdapter = this.getActiveAdapter();
+
+    // Check retained in-memory provider result first
+    const retained = this.retainedProviderResults.get(existing.orderId);
+    let knownMyStarsId =
+      (activeAdapter instanceof MyStarsFulfillmentAdapter
+        ? activeAdapter.resolveMyStarsExternalOrderId(existing)
+        : existing.mystarsOrderId) ||
+      retained?.claimedOrder?.mystarsOrderId ||
+      (retained?.adapterResult?.externalReference?.startsWith('ms_') ||
+      retained?.adapterResult?.externalReference?.startsWith('ord_')
+        ? retained.adapterResult.externalReference
+        : undefined);
+
+    let scannedPages = 0;
+
+    // If no external ID is recorded yet, but a previous attempt occurred or create was in flight (or reconcileOnly is requested),
+    // reconcile via GET /v1/orders before ever issuing a new POST /v1/orders.
+    if (
+      !knownMyStarsId &&
+      activeAdapter instanceof MyStarsFulfillmentAdapter &&
+      myStarsClient.isConfigured() &&
+      (params.reconcileOnly ||
+        existing.mystarsCreateInFlight ||
+        Boolean(existing.mystarsAmbiguousPostAt) ||
+        (existing.fulfillmentAttempts ?? 0) > 0)
+    ) {
+      const recon = await activeAdapter.reconcileAmbiguousCreateOrder(existing);
+      scannedPages = recon.pagesScanned;
+      if (recon.status === 'found') {
+        knownMyStarsId = recon.mystarsOrderId;
+      } else if (
+        recon.status === 'ambiguous_multiple' ||
+        recon.status === 'insufficient_data'
+      ) {
+        const reason =
+          recon.status === 'ambiguous_multiple'
+            ? `В MyStars найдено несколько подходящих заказов (${recon.count}). Автоповтор POST /v1/orders заблокирован для защиты от дублей.`
+            : recon.reason;
+        const nowIso = new Date().toISOString();
+        await firestoreRepo.updateDoc<Order>('orders', existing.orderId, {
+          needsManualReconciliation: true,
+          fulfillmentLastError: reason.slice(0, 500),
+          updatedAt: nowIso,
+        });
+        const reloaded =
+          (await firestoreRepo.getDoc<Order>('orders', existing.orderId)) ||
+          existing;
+        return {
+          order: reloaded,
+          action: 'quarantined_ambiguous',
+          message: reason,
+        };
+      }
+    }
+
+    // If we have an existing MyStars external order ID, synchronize its status via GET /v1/orders/{id}
+    if (knownMyStarsId && activeAdapter.checkExternalStatus) {
+      const orderWithExtId: Order = {
+        ...existing,
+        mystarsOrderId: knownMyStarsId,
+        externalExecutionReference:
+          existing.externalExecutionReference || knownMyStarsId,
+      };
+      try {
+        const extStatus = await activeAdapter.checkExternalStatus(
+          orderWithExtId,
+          idempotencyKey,
+        );
+        if (extStatus.alreadyExecuted && extStatus.status === 'completed') {
+          const completed = await this.completeOrder({
+            orderId: existing.orderId,
+            adminNote:
+              extStatus.details ||
+              `Выдача подтверждена через MyStars (${knownMyStarsId}).`,
+            adminTelegramId: params.adminTelegramId,
+            bot: params.bot,
+          });
+          return {
+            order: completed,
+            action: 'synced_completed',
+            message: `MyStars подтвердил доставку (${knownMyStarsId}) — заказ выполнен!`,
+          };
+        }
+
+        const nowIso = new Date().toISOString();
+        const syncedHints = this.extractMyStarsMetadataFromOrder(orderWithExtId);
+        await firestoreRepo.updateDoc<Order>('orders', existing.orderId, {
+          ...syncedHints,
+          mystarsOrderId: extStatus.externalReference || knownMyStarsId,
+          externalExecutionReference:
+            extStatus.externalReference || knownMyStarsId,
+          fulfillmentStatus: 'processing',
+          needsManualReconciliation: false,
+          mystarsCreateInFlight: false,
+          mystarsAmbiguousPostAt: undefined,
+          fulfillmentLastError: undefined,
+          fulfillmentNextRetryAt: undefined,
+          fulfillmentNote: (
+            extStatus.details ||
+            `Статус MyStars (${knownMyStarsId}) синхронизирован, заказ в очереди polling.`
+          ).slice(0, 500),
+          updatedAt: nowIso,
+        });
+        const updated =
+          (await firestoreRepo.getDoc<Order>('orders', existing.orderId)) ||
+          orderWithExtId;
+        return {
+          order: updated,
+          action: 'synced_processing',
+          message: `Заказ MyStars (${knownMyStarsId}) активен (статус: ${updated.mystarsOrderStatus || 'processing'}) — возвращён в очередь автоматического polling.`,
+        };
+      } catch (error) {
+        if (error instanceof MyStarsApiError && !error.retryable) {
+          const nowIso = new Date().toISOString();
+          await firestoreRepo.updateDoc<Order>('orders', existing.orderId, {
+            fulfillmentStatus: 'failed',
+            needsManualReconciliation: true,
+            mystarsCreateInFlight: false,
+            mystarsOrderStatus: error.mystarsStatus || existing.mystarsOrderStatus,
+            mystarsFailureReason: error.message.slice(0, 500),
+            fulfillmentLastError: error.message.slice(0, 500),
+            updatedAt: nowIso,
+          });
+          const failedOrder =
+            (await firestoreRepo.getDoc<Order>('orders', existing.orderId)) ||
+            existing;
+          return {
+            order: failedOrder,
+            action: 'terminal_failure',
+            message: error.message,
+          };
+        }
+        throw error;
+      }
+    }
+
+    // In read-only reconciliation mode (reconcileOnly: true), never execute POST /v1/orders.
+    // Record that GET /v1/orders confirmed no existing order while preserving attempt history and payment IDs.
+    if (params.reconcileOnly) {
+      const nowIso = new Date().toISOString();
+      const note = `Сверка с MyStars (GET /v1/orders, стр.: ${scannedPages}): внешний заказ не найден. Повторный POST /v1/orders не отправлялся (режим безопасной сверки).`;
+      await firestoreRepo.updateDoc<Order>('orders', existing.orderId, {
+        mystarsCreateInFlight: false,
+        fulfillmentNote: note.slice(0, 500),
+        updatedAt: nowIso,
+      });
+      const reloaded =
+        (await firestoreRepo.getDoc<Order>('orders', existing.orderId)) ||
+        existing;
+      return {
+        order: reloaded,
+        action: 'not_found_in_mystars',
+        message: note,
+      };
+    }
+
+    // Safety guard: if an ambiguous POST attempt happened previously without a locked fulfillmentIdempotencyKey,
+    // do not automatically re-send POST /v1/orders.
+    if (hadAmbiguousPostAttempt && !hadLockedIdempotencyKey) {
+      const reason =
+        'После неопределённого POST /v1/orders заказ не найден в GET /v1/orders, но исходный fulfillmentIdempotencyKey отсутствует. Автоповтор POST /v1/orders заблокирован для защиты от дублирования.';
+      const nowIso = new Date().toISOString();
+      await firestoreRepo.updateDoc<Order>('orders', existing.orderId, {
+        needsManualReconciliation: true,
+        fulfillmentLastError: reason.slice(0, 500),
+        updatedAt: nowIso,
+      });
+      const reloaded =
+        (await firestoreRepo.getDoc<Order>('orders', existing.orderId)) ||
+        existing;
+      return {
+        order: reloaded,
+        action: 'quarantined_ambiguous',
+        message: reason,
+      };
+    }
+
+    // Confirmed no external order exists in MyStars yet and idempotency key is available:
+    // clear manual quarantine while strictly preserving fulfillmentAttempts, activePaymentId, and external invoice history.
+    const nowIso = new Date().toISOString();
+    const resetOrder = await firestoreRepo.runTransaction<Order>(async (tx) => {
+      const latest = (await tx.get<Order>('orders', existing.orderId)) || existing;
+      if (latest.fulfillmentStatus === 'completed') {
+        return latest;
+      }
+      const next: Order = {
+        ...latest,
+        fulfillmentStatus: 'paid',
+        fulfillmentIdempotencyKey:
+          latest.fulfillmentIdempotencyKey || idempotencyKey,
+        fulfillmentAttempts: latest.fulfillmentAttempts ?? 0,
+        fulfillmentLastError: undefined,
+        fulfillmentNextRetryAt: undefined,
+        needsManualReconciliation: false,
+        mystarsCreateInFlight: false,
+        mystarsAmbiguousPostAt: undefined,
+        mystarsFailureReason: undefined,
+        updatedAt: nowIso,
+      };
+      tx.set<Order>('orders', next.orderId, next);
+      return next;
+    });
+
+    const recovered = await this.initiateFulfillment(resetOrder, params.bot, {
+      allowManualRetryAttempt: true,
+    });
+    return {
+      order: recovered,
+      action:
+        recovered.fulfillmentStatus === 'completed'
+          ? 'synced_completed'
+          : 'reinitiated',
+      message:
+        recovered.fulfillmentStatus === 'completed'
+          ? `Автовыдача через MyStars успешно завершена (${recovered.mystarsOrderId || 'completed'})!`
+          : `Автовыдача перезапущена (статус: ${recovered.fulfillmentStatus}${recovered.mystarsOrderId ? `, MyStars ID: ${recovered.mystarsOrderId}` : ''}).`,
+    };
   }
 }

@@ -23,6 +23,7 @@ import {
   paymentProviderGateway as defaultGateway,
 } from './src/services/PaymentProviders.ts';
 import { BalanceTopUpProvider } from './src/types.ts';
+import type { Context, Telegraf } from 'telegraf';
 
 export interface RawBodyRequest extends Request {
   rawBody?: string | Buffer;
@@ -32,6 +33,7 @@ export interface ServerDependencies {
   balanceSvc?: BalanceService;
   paymentSvc?: PaymentService;
   gateway?: PaymentProviderGateway;
+  botInstance?: Telegraf<Context> | null;
 }
 
 let isShuttingDown = false;
@@ -94,13 +96,17 @@ export async function handleProviderWebhookRequest(
         (orderResult.status === 'paid' || orderResult.status === 'overpaid') &&
         orderResult.order
       ) {
-        const botInstance = botManager.getBotInstance();
+        const botInstance =
+          deps?.botInstance !== undefined
+            ? deps.botInstance
+            : botManager.getBotInstance();
         if (!orderResult.duplicate || orderResult.needsFulfillmentRecovery) {
-          FulfillmentService.initiateFulfillment(orderResult.order, botInstance).catch(
-            () => {
-              // Recovery worker retries if transport/fulfillment fails temporarily
-            },
-          );
+          await FulfillmentService.initiateFulfillment(
+            orderResult.order,
+            botInstance,
+          ).catch(() => {
+            // Recovery worker retries if transport/fulfillment fails temporarily
+          });
         }
         if (!orderResult.duplicate && botInstance) {
           const order = orderResult.order;

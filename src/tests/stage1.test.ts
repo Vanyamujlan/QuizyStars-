@@ -99,6 +99,7 @@ import {
 import {
   formatAdminNotificationReviewMessage,
   formatAdminOrderCard,
+  formatAdminStatsMessage,
   formatCatalogOverviewMessage,
   formatHelpMessage,
   formatOrderCheckoutChooserMessage,
@@ -132,6 +133,7 @@ import {
   MyStarsTransportError,
   MyStarsValidationError,
   buildMyStarsApiV1Url,
+  calculateOrderNetProfitUsdCents,
   myStarsClient,
   parseRetryAfterSeconds,
   usdtDecimalToUsdCents,
@@ -23744,6 +23746,1503 @@ async function runFullAuditTestSuite(): Promise<void> {
       }
 
       return 'Повторная или конкурентная обработка заказа с mystarsOrderId никогда не вызывает повторный POST /v1/orders и создаёт ровно 1 транзакцию fulfillment_completed и 1 уведомление покупателю.';
+    },
+  );
+
+  // =========================================================================
+  // FINAL LIVE INTEGRATION & AUTOMATIC ORDER FULFILLMENT SUITE
+  // =========================================================================
+
+  await runTest(
+    'FINAL-LIVE-01',
+    'Fulfillment',
+    'End-to-End CryptoBot & xRocket Payment → Automatic MyStars Order Creation → Polling Delivery → Accurate P&L & Buyer Notification',
+    async () => {
+      firestoreRepo.enableIsolatedTestMode(true);
+      FulfillmentService.resetAdapterToDefault();
+      FulfillmentService.resetMyStarsPollingState();
+
+      const sentMessages: Array<{ chatId: number | string; text: string }> = [];
+      const mockBot = {
+        telegram: {
+          sendMessage: async (chatId: number | string, text: string) => {
+            sentMessages.push({ chatId, text });
+            return { message_id: sentMessages.length };
+          },
+        },
+      } as unknown as Telegraf<Context>;
+
+      let cbVerifyCalls = 0;
+      let xrVerifyCalls = 0;
+      let cbPayId = '';
+      let xrPayId = '';
+      const mystarsPostOrders: Array<{ idempotencyKey: string; body: Record<string, unknown> }> = [];
+      const mystarsStatusByOrderId = new Map<string, string>();
+
+      const gw = new PaymentProviderGateway(
+        async (req: HttpTransportRequest): Promise<HttpTransportResponse> => {
+          if (req.url.includes('getExchangeRates')) {
+            return {
+              status: 200,
+              ok: true,
+              json: {
+                ok: true,
+                result: [
+                  { source: 'USDT', target: 'USD', rate: '1.00', is_valid: true },
+                  { source: 'TON', target: 'USD', rate: '5.00', is_valid: true },
+                ],
+              },
+            };
+          }
+          if (req.url.includes('createInvoice')) {
+            const parsed = JSON.parse(req.body || '{}') as Record<string, unknown>;
+            cbPayId = String(parsed.payload || '');
+            return {
+              status: 200,
+              ok: true,
+              json: {
+                ok: true,
+                result: {
+                  invoice_id: 'cb_live_inv_101',
+                  status: 'active',
+                  amount: String(parsed.amount),
+                  asset: String(parsed.asset),
+                  currency_type: 'crypto',
+                  bot_invoice_url: 'https://t.me/CryptoBot?start=cb_live_inv_101',
+                  payload: cbPayId,
+                },
+              },
+            };
+          }
+          if (req.url.includes('getInvoices')) {
+            cbVerifyCalls += 1;
+            return {
+              status: 200,
+              ok: true,
+              json: {
+                ok: true,
+                result: {
+                  items: [
+                    {
+                      invoice_id: 'cb_live_inv_101',
+                      status: 'paid',
+                      paid_amount: '2.00',
+                      paid_asset: 'USDT',
+                      amount: '2.00',
+                      asset: 'USDT',
+                      currency_type: 'crypto',
+                      fee_in_usd: '0.06',
+                      payload: cbPayId,
+                    },
+                  ],
+                },
+              },
+            };
+          }
+          if (req.url.includes('/rates')) {
+            return {
+              status: 200,
+              ok: true,
+              json: {
+                success: true,
+                data: { TON: 5.0, USDT: 1.0 },
+              },
+            };
+          }
+          if ((req.url.endsWith('/invoices') || req.url.endsWith('/invoice')) && req.method === 'POST') {
+            const parsed = JSON.parse(req.body || '{}') as Record<string, unknown>;
+            xrPayId = String(parsed.clientInvoiceId || parsed.payload || '');
+            return {
+              status: 200,
+              ok: true,
+              json: {
+                success: true,
+                data: {
+                  id: 'xr_live_inv_202',
+                  status: 'PENDING',
+                  priceAmount: parsed.priceAmount ?? parsed.amount,
+                  priceCurrency: parsed.priceCurrency ?? parsed.currency,
+                  links: {
+                    telegramBotLink: 'https://t.me/xrocket?start=xr_live_inv_202',
+                  },
+                  clientInvoiceId: xrPayId,
+                },
+              },
+            };
+          }
+          if (
+            req.url.includes('/invoice?invoiceId=xr_live_inv_202') ||
+            req.url.includes('/invoice/xr_live_inv_202')
+          ) {
+            xrVerifyCalls += 1;
+            return {
+              status: 200,
+              ok: true,
+              json: {
+                success: true,
+                data: {
+                  id: 'xr_live_inv_202',
+                  status: 'PAID',
+                  priceAmount: '2.78',
+                  priceCurrency: 'TON',
+                  paidAmount: '2.78',
+                  paidCurrency: 'TON',
+                  network: 'TON',
+                  feeInUsd: '0.21',
+                  clientInvoiceId: xrPayId,
+                },
+              },
+            };
+          }
+          throw new Error(`Unexpected payment gateway URL: ${req.url}`);
+        },
+        TEST_MOCK_CREDS,
+      );
+
+      const ps = new PaymentService('final-live-01', gw);
+      const bs = new BalanceService(gw);
+
+      myStarsClient.setCredentialsOverride({
+        apiKey: 'ms_live_key_final_01',
+        apiBaseUrl: 'https://mystars.example/api',
+        paymentCurrency: 'usdt_ton',
+      });
+      myStarsClient.setHttpTransport(async (req: HttpTransportRequest): Promise<HttpTransportResponse> => {
+        if (req.url.endsWith('/v1/recipients/check')) {
+          return {
+            status: 200,
+            ok: true,
+            json: {
+              resolved: true,
+              eligible: true,
+              recipient_name: 'Vanya Buyer',
+            },
+          };
+        }
+        if (req.url.endsWith('/v1/orders') && req.method === 'POST') {
+          const idemKey = req.headers?.['Idempotency-Key'] || req.headers?.['idempotency-key'] || '';
+          const body = JSON.parse(req.body || '{}') as Record<string, unknown>;
+          mystarsPostOrders.push({ idempotencyKey: idemKey, body });
+          const msOrderId = `ms_live_ord_${mystarsPostOrders.length}`;
+          mystarsStatusByOrderId.set(msOrderId, 'purchasing');
+          const isPremium = body.type === 'premium' || body.product === 'premium';
+          const totalUsdt = isPremium ? '11.20' : '1.42';
+          const subtotalUsdt = isPremium ? '11.15' : '1.40';
+          const procFeeUsdt = isPremium ? '0.05' : '0.02';
+          return {
+            status: 200,
+            ok: true,
+            json: {
+              order_id: msOrderId,
+              status: 'purchasing',
+              type: isPremium ? 'premium' : 'stars',
+              recipient_username: String(body.username || body.recipient_username || 'VanyaStarBuyer'),
+              quantity: isPremium ? undefined : 100,
+              months: isPremium ? 3 : undefined,
+              payment: {
+                currency: 'usdt_ton',
+                chain: 'ton',
+                pay_to_address: 'UQMyStarsPoolAddressLive01',
+                memo: msOrderId,
+                amount: totalUsdt,
+                amount_units: isPremium ? '11200000' : '1420000',
+                fee: {
+                  subtotal: subtotalUsdt,
+                  processing_fee: procFeeUsdt,
+                  total: totalUsdt,
+                  currency: 'usdt_ton',
+                  description: 'MyStars FaaS v1 fee',
+                },
+              },
+            },
+          };
+        }
+        if (req.url.includes('/v1/orders/ms_live_ord_')) {
+          const msId = req.url.split('/v1/orders/')[1];
+          const isSecond = msId === 'ms_live_ord_2';
+          const status = mystarsStatusByOrderId.get(msId) || 'delivered';
+          const totalUsdt = isSecond ? '11.20' : '1.42';
+          const subtotalUsdt = isSecond ? '11.15' : '1.40';
+          const procFeeUsdt = isSecond ? '0.05' : '0.02';
+          const nowIso = new Date().toISOString();
+          return {
+            status: 200,
+            ok: true,
+            json: {
+              order_id: msId,
+              status,
+              type: isSecond ? 'premium' : 'stars',
+              recipient_username: 'VanyaStarBuyer',
+              quantity: isSecond ? undefined : 100,
+              months: isSecond ? 3 : undefined,
+              created_at: nowIso,
+              updated_at: nowIso,
+              payment: {
+                currency: 'usdt_ton',
+                chain: 'ton',
+                pay_to_address: 'UQMyStarsPoolAddressLive01',
+                memo: msId,
+                amount: totalUsdt,
+                amount_units: isSecond ? '11200000' : '1420000',
+                fee: {
+                  subtotal: subtotalUsdt,
+                  processing_fee: procFeeUsdt,
+                  total: totalUsdt,
+                  currency: 'usdt_ton',
+                  description: 'MyStars FaaS v1 fee',
+                },
+              },
+              payment_tx: `tx_pay_${msId}`,
+              purchase_tx: status === 'delivered' ? `tx_purch_${msId}` : undefined,
+            },
+          };
+        }
+        throw new Error(`Unexpected MyStars URL: ${req.url}`);
+      });
+
+      try {
+        // 1. Сценарий A: Оплата заказа 100 Stars ($2.00) через CryptoBot (USDT)
+        const buyer = { id: 910101, username: 'VanyaStarBuyer', first_name: 'Vanya' };
+        await UserService.upsertFromTelegram(buyer);
+        const orderStars = await OrderService.createOrder({
+          telegramUser: buyer,
+          productId: 'stars_custom',
+          quantity: 100,
+          recipientUsername: '@VanyaStarBuyer',
+        });
+        assert.equal(orderStars.totalPriceUsdCents, 200);
+
+        const cbInvoice = await ps.createOrReuseOrderPayment({
+          orderId: orderStars.orderId,
+          callerTelegramId: buyer.id,
+          provider: 'cryptobot',
+          currency: 'USDT',
+          network: 'TON',
+        });
+
+        const cbRawWebhook = JSON.stringify({
+          update_type: 'invoice_paid',
+          payload: {
+            invoice_id: 'cb_live_inv_101',
+            status: 'paid',
+            paid_amount: '2.00',
+            paid_asset: 'USDT',
+            currency_type: 'crypto',
+            payload: cbInvoice.payment.paymentId,
+          },
+        });
+        const cbSig = computeCryptoBotWebhookSignature(
+          cbRawWebhook,
+          TEST_MOCK_CREDS.cryptobotApiToken,
+        );
+
+        const cbWhRes = createMockExpressRes();
+        await handleProviderWebhookRequest(
+          'cryptobot',
+          {
+            rawBody: cbRawWebhook,
+            body: JSON.parse(cbRawWebhook),
+            headers: { 'crypto-pay-api-signature': cbSig },
+          } as unknown as Request,
+          cbWhRes.res,
+          { balanceSvc: bs, paymentSvc: ps, gateway: gw, botInstance: mockBot },
+        );
+        assert.equal(cbWhRes.getStatus(), 200);
+        assert.equal(cbVerifyCalls, 1, 'Статус оплаты CryptoBot должен быть перепроверен через getInvoices API');
+        assert.equal(mystarsPostOrders.length, 1, 'После подтверждения оплаты должен автоматически создаться заказ в MyStars');
+        assert.equal(
+          mystarsPostOrders[0].idempotencyKey,
+          `fulfill_${orderStars.orderId}`,
+          'В MyStars должен передаваться детерминированный Idempotency-Key',
+        );
+
+        // Повторный (дублирующийся) вебхук CryptoBot не должен вызывать повторное списание или второй заказ в MyStars
+        const cbDupRes = createMockExpressRes();
+        await handleProviderWebhookRequest(
+          'cryptobot',
+          {
+            rawBody: cbRawWebhook,
+            body: JSON.parse(cbRawWebhook),
+            headers: { 'crypto-pay-api-signature': cbSig },
+          } as unknown as Request,
+          cbDupRes.res,
+          { balanceSvc: bs, paymentSvc: ps, gateway: gw, botInstance: mockBot },
+        );
+        assert.equal(cbDupRes.getStatus(), 200);
+        assert.equal(mystarsPostOrders.length, 1, 'Дубликат вебхука CryptoBot не должен создавать второй заказ в MyStars');
+
+        const starsAfterPaid = (await OrderService.getOrderById(orderStars.orderId))!;
+        assert.equal(starsAfterPaid.paymentStatus, 'paid');
+        assert.equal(starsAfterPaid.fulfillmentStatus, 'processing');
+        assert.equal(starsAfterPaid.mystarsOrderId, 'ms_live_ord_1');
+        // CryptoBot fee: 3% от 200 центов = 6 центов. MyStars wholesale total cost = 142 цента ($1.42), из них processing fee = 2 цента.
+        // Net Profit = 200 - 6 - 142 = 52 цента ($0.52)
+        assert.equal(starsAfterPaid.grossRevenueUsdCents, 200);
+        assert.equal(starsAfterPaid.providerFeeUsdCents, 6);
+        assert.equal(starsAfterPaid.mystarsCostUsdCents, 142);
+        assert.equal(starsAfterPaid.tonNetworkFeeUsdCents, 2);
+        assert.equal(starsAfterPaid.netProfitUsdCents, 52);
+
+        // Завершение доставки в MyStars -> polling переводит заказ в completed и уведомляет клиента
+        mystarsStatusByOrderId.set('ms_live_ord_1', 'delivered');
+        const pollRes1 = await FulfillmentService.pollMyStarsOrders(mockBot);
+        assert.equal(pollRes1.completed, 1);
+
+        const starsCompleted = (await OrderService.getOrderById(orderStars.orderId))!;
+        assert.equal(starsCompleted.fulfillmentStatus, 'completed');
+        assert.equal(starsCompleted.paymentStatus, 'completed');
+        assert.equal(starsCompleted.mystarsPurchaseTx, 'tx_purch_ms_live_ord_1');
+        assert.ok(
+          sentMessages.some(
+            (m) => m.chatId === buyer.id && m.text.includes('выполнен!'),
+          ),
+          'Покупатель должен получить уведомление в Telegram после доставки MyStars',
+        );
+
+        // 2. Сценарий B: Оплата заказа Telegram Premium 3 мес ($13.90 = 1390 центов) через xRocket (TON по курсу 1 USD = 0.2 TON -> 2.78 TON)
+        const orderPrem = await OrderService.createOrder({
+          telegramUser: buyer,
+          productId: 'premium_3m',
+          quantity: 1,
+          recipientUsername: '@VanyaStarBuyer',
+        });
+        assert.equal(orderPrem.totalPriceUsdCents, 1390);
+
+        const xrInvoice = await ps.createOrReuseOrderPayment({
+          orderId: orderPrem.orderId,
+          callerTelegramId: buyer.id,
+          provider: 'xrocket',
+          currency: 'TON',
+          network: 'TON',
+        });
+
+        const xrRawWebhook = JSON.stringify({
+          id: 'xr_live_inv_202',
+          status: 'paid',
+          amount: 2.78,
+          paidAmount: 2.78,
+          currency: 'TON',
+          payload: xrInvoice.payment.paymentId,
+        });
+        const xrSig = computeXRocketWebhookSignature(
+          xrRawWebhook,
+          TEST_MOCK_CREDS.xrocketApiKey,
+        );
+
+        const xrWhRes = createMockExpressRes();
+        await handleProviderWebhookRequest(
+          'xrocket',
+          {
+            rawBody: xrRawWebhook,
+            body: JSON.parse(xrRawWebhook),
+            headers: { 'rocket-pay-signature': xrSig },
+          } as unknown as Request,
+          xrWhRes.res,
+          { balanceSvc: bs, paymentSvc: ps, gateway: gw, botInstance: mockBot },
+        );
+        assert.equal(xrWhRes.getStatus(), 200);
+        assert.equal(xrVerifyCalls, 1, 'Статус оплаты xRocket должен быть перепроверен через /api/v1/invoice');
+        assert.equal(mystarsPostOrders.length, 2, 'После оплаты xRocket должен автоматически создаться заказ в MyStars');
+
+        // Дубликат вебхука xRocket
+        const xrDupRes = createMockExpressRes();
+        await handleProviderWebhookRequest(
+          'xrocket',
+          {
+            rawBody: xrRawWebhook,
+            body: JSON.parse(xrRawWebhook),
+            headers: { 'rocket-pay-signature': xrSig },
+          } as unknown as Request,
+          xrDupRes.res,
+          { balanceSvc: bs, paymentSvc: ps, gateway: gw, botInstance: mockBot },
+        );
+        assert.equal(xrDupRes.getStatus(), 200);
+        assert.equal(mystarsPostOrders.length, 2, 'Дубликат вебхука xRocket не должен создавать дубликат заказа в MyStars');
+
+        mystarsStatusByOrderId.set('ms_live_ord_2', 'delivered');
+        await FulfillmentService.pollMyStarsOrders(mockBot);
+
+        const premCompleted = (await OrderService.getOrderById(orderPrem.orderId))!;
+        assert.equal(premCompleted.fulfillmentStatus, 'completed');
+        // xRocket fee: 1.5% от 1390 центов = Math.round(1390 * 150 / 10000) = 21 цент.
+        // MyStars total wholesale cost = 1120 центов ($11.20), из них processing fee = 5 центов ($0.05).
+        // Net Profit = 1390 - 21 - 1120 = 249 центов ($2.49)
+        assert.equal(premCompleted.grossRevenueUsdCents, 1390);
+        assert.equal(premCompleted.providerFeeUsdCents, 21);
+        assert.equal(premCompleted.mystarsCostUsdCents, 1120);
+        assert.equal(premCompleted.tonNetworkFeeUsdCents, 5);
+        assert.equal(premCompleted.netProfitUsdCents, 249);
+
+        const savedXrPayment = await firestoreRepo.getDoc<PaymentRecord>(
+          'payments',
+          premCompleted.activePaymentId!,
+        );
+        const adminCardHtml = formatAdminOrderCard(premCompleted, savedXrPayment);
+        assert.ok(adminCardHtml.includes('2.78 TON'), 'Карточка админа должна отображать фактически полученную сумму и валюту');
+        assert.ok(adminCardHtml.includes('$13.90'), 'Карточка админа должна отображать цену продажи клиенту');
+        assert.ok(adminCardHtml.includes('$0.21'), 'Карточка админа должна отображать комиссию платёжной системы');
+        assert.ok(adminCardHtml.includes('$11.20'), 'Карточка админа должна отображать себестоимость MyStars');
+        assert.ok(adminCardHtml.includes('$0.05'), 'Карточка админа должна отображать сервисный сбор MyStars');
+        assert.ok(adminCardHtml.includes('$2.49'), 'Карточка админа должна отображать чистую прибыль');
+      } finally {
+        myStarsClient.setCredentialsOverride(null);
+        myStarsClient.resetHttpTransport();
+        FulfillmentService.resetMyStarsPollingState();
+      }
+
+      return 'Полная цепочка CryptoBot и xRocket → MyStars → доставка → расчёт чистой прибыли и уведомление покупателя работает автоматически и идемпотентно.';
+    },
+  );
+
+  await runTest(
+    'FINAL-LIVE-02',
+    'Payments',
+    'Accurate Profit Formula & Strict Protection Against Fictitious Profit When MyStars Cost Is Unknown',
+    async () => {
+      firestoreRepo.enableIsolatedTestMode(true);
+
+      // 1. Формула Net Profit = Customer Payment - Payment Provider Fees - MyStars Cost - Other Fees
+      assert.equal(
+        calculateOrderNetProfitUsdCents({
+          customerPaymentUsdCents: 1000,
+          providerFeeUsdCents: 30,
+          mystarsCostUsdCents: 710,
+          otherFeesUsdCents: 10,
+        }),
+        250,
+      );
+
+      // 2. Если себестоимость выдачи MyStars неизвестна (undefined, null, 0, <0) — функция ОБЯЗАНА вернуть undefined (никакой фиктивной 100% прибыли)
+      assert.equal(
+        calculateOrderNetProfitUsdCents({
+          customerPaymentUsdCents: 1000,
+          providerFeeUsdCents: 30,
+          mystarsCostUsdCents: undefined,
+          otherFeesUsdCents: 0,
+        }),
+        undefined,
+      );
+      assert.equal(
+        calculateOrderNetProfitUsdCents({
+          customerPaymentUsdCents: 1000,
+          providerFeeUsdCents: 30,
+          mystarsCostUsdCents: 0,
+          otherFeesUsdCents: 0,
+        }),
+        undefined,
+      );
+
+      // 3. Проверка карточки заказа админа, когда себестоимость MyStars ещё неизвестна
+      const nowIso = new Date().toISOString();
+      const orderWithoutCost: Order = {
+        orderId: 'ord_no_cost_live_02',
+        userId: 'tg_910202',
+        userTelegramId: 910202,
+        username: 'nocostbuyer',
+        recipientUsername: 'nocostbuyer',
+        productId: 'stars_custom',
+        productName: '250 Telegram Stars',
+        category: 'stars',
+        quantity: 250,
+        totalPriceUsdCents: 500,
+        totalPrice: 500,
+        grossRevenueUsdCents: 500,
+        providerFeeUsdCents: 15,
+        currency: 'USD',
+        paymentMethod: 'cryptobot',
+        paymentStatus: 'paid',
+        fulfillmentStatus: 'processing',
+        fulfillmentProvider: 'mystars',
+        mystarsOrderId: 'ms_nocost_1',
+        mystarsOrderStatus: 'created',
+        mystarsCurrency: 'usdt_ton',
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+
+      const cardHtml = formatAdminOrderCard(orderWithoutCost);
+      assert.ok(
+        cardHtml.includes('Себестоимость MyStars: <i>неизвестна</i>'),
+        'При неизвестной себестоимости карточка должна явно указывать, что себестоимость неизвестна',
+      );
+      assert.ok(
+        cardHtml.includes('Прибыль: <i>ожидает расчёта себестоимости MyStars</i>'),
+        'При неизвестной себестоимости карточка не должна выводить фиктивную прибыль',
+      );
+      assert.equal(
+        cardHtml.includes('Прибыль: <code>$5.00</code>'),
+        false,
+        'Выручка никогда не должна выдаваться за чистую прибыль при отсутствии себестоимости',
+      );
+
+      // 4. Проверка сводной статистики админа
+      const statsHtml = formatAdminStatsMessage({
+        totalUsers: 10,
+        blockedUsers: 0,
+        totalOrders: 3,
+        pendingOrdersCount: 0,
+        paidOrdersCount: 1,
+        completedOrdersCount: 1,
+        refundedOrdersCount: 0,
+        failedOrdersCount: 1,
+        totalUsdRevenueCents: 1590,
+        totalProviderFeesCents: 27,
+        totalMyStarsCostCents: 1255,
+        totalNetProfitCents: 301,
+        ordersWithKnownProfitCount: 2,
+        totalProducts: 5,
+        activeProducts: 5,
+        recentTransactions: [],
+      });
+      assert.ok(statsHtml.includes('проблемные: 1'));
+      assert.ok(statsHtml.includes('$12.55'));
+      assert.ok(statsHtml.includes('$0.27'));
+      assert.ok(statsHtml.includes('$3.01'));
+
+      return 'Расчёт прибыли строго учитывает все комиссии и себестоимость MyStars, а при неизвестной себестоимости никогда не показывает фиктивную прибыль.';
+    },
+  );
+
+  await runTest(
+    'FINAL-LIVE-03',
+    'Fulfillment',
+    'Insufficient MyStars Balance / 429 Order Cap / Network Timeout Recovery & Safe Admin Recovery Action (recoverProblemOrder)',
+    async () => {
+      firestoreRepo.enableIsolatedTestMode(true);
+      FulfillmentService.resetAdapterToDefault();
+      FulfillmentService.resetMyStarsPollingState();
+
+      const mockBot = {
+        telegram: {
+          sendMessage: async () => ({ message_id: 1 }),
+        },
+      } as unknown as Telegraf<Context>;
+
+      let postOrdersCount = 0;
+      let listOrdersCount = 0;
+      let getOrderCount = 0;
+      let simulateTimeoutOnPost = true;
+      let simulateInsufficientBalanceCap = false;
+      let remoteOrderCreated = false;
+
+      const makePaymentBlock = (memoId: string) => ({
+        currency: 'usdt_ton',
+        chain: 'ton',
+        pay_to_address: 'UQPoolAddr03',
+        memo: memoId,
+        amount: '1.42',
+        amount_units: '1420000',
+        fee: {
+          subtotal: '1.40',
+          processing_fee: '0.02',
+          total: '1.42',
+          currency: 'usdt_ton',
+          description: 'MyStars FaaS v1 fee',
+        },
+      });
+
+      myStarsClient.setCredentialsOverride({
+        apiKey: 'ms_live_key_final_03',
+        apiBaseUrl: 'https://mystars.example/api',
+        paymentCurrency: 'usdt_ton',
+      });
+      myStarsClient.setHttpTransport(async (req: HttpTransportRequest): Promise<HttpTransportResponse> => {
+        if (req.url.endsWith('/v1/recipients/check')) {
+          return {
+            status: 200,
+            ok: true,
+            json: {
+              resolved: true,
+              eligible: true,
+              recipient_name: 'RecoverTargetUser',
+            },
+          };
+        }
+        if (req.url.endsWith('/v1/orders') && req.method === 'POST') {
+          postOrdersCount += 1;
+          if (simulateTimeoutOnPost) {
+            // Заказ фактически создался на стороне MyStars, но соединение оборвалось по таймауту
+            remoteOrderCreated = true;
+            throw new MyStarsTransportError('MyStars request timed out after 15000ms', true);
+          }
+          if (simulateInsufficientBalanceCap) {
+            return {
+              status: 429,
+              ok: false,
+              headers: { 'retry-after': '15' },
+              json: {
+                error: 'Too many unpaid orders (awaiting_payment cap reached — top up balance)',
+              },
+            };
+          }
+          return {
+            status: 200,
+            ok: true,
+            json: {
+              order_id: 'ms_rec_after_topup_2',
+              status: 'delivered',
+              type: 'stars',
+              recipient_username: 'RecoverTargetUser',
+              quantity: 100,
+              payment: makePaymentBlock('ms_rec_after_topup_2'),
+              purchase_tx: 'tx_purch_after_topup_2',
+            },
+          };
+        }
+        if (req.url.includes('/v1/orders?') && req.method === 'GET') {
+          listOrdersCount += 1;
+          const nowIso = new Date().toISOString();
+          return {
+            status: 200,
+            ok: true,
+            json: {
+              orders: remoteOrderCreated
+                ? [
+                    {
+                      order_id: 'ms_timeout_reconciled_1',
+                      status: 'delivered',
+                      type: 'stars',
+                      recipient_username: 'RecoverTargetUser',
+                      quantity: 100,
+                      created_at: nowIso,
+                      updated_at: nowIso,
+                      payment: makePaymentBlock('ms_timeout_reconciled_1'),
+                      purchase_tx: 'tx_purch_reconciled_1',
+                    },
+                  ]
+                : [],
+            },
+          };
+        }
+        if (req.url.includes('/v1/orders/ms_timeout_reconciled_1')) {
+          getOrderCount += 1;
+          const nowIso = new Date().toISOString();
+          return {
+            status: 200,
+            ok: true,
+            json: {
+              order_id: 'ms_timeout_reconciled_1',
+              status: 'delivered',
+              type: 'stars',
+              recipient_username: 'RecoverTargetUser',
+              quantity: 100,
+              created_at: nowIso,
+              updated_at: nowIso,
+              payment: makePaymentBlock('ms_timeout_reconciled_1'),
+              purchase_tx: 'tx_purch_reconciled_1',
+            },
+          };
+        }
+        throw new Error(`Unexpected MyStars URL in FINAL-LIVE-03: ${req.url}`);
+      });
+
+      try {
+        const buyer = { id: 910303, username: 'RecoverTargetUser', first_name: 'RecBuyer' };
+        await UserService.upsertFromTelegram(buyer);
+
+        // Сценарий 1: Таймаут после успешного создания заказа в MyStars -> безопасное восстановление через GET /v1/orders без дубликата POST
+        const ordTimeout = await OrderService.createOrder({
+          telegramUser: buyer,
+          productId: 'stars_custom',
+          quantity: 100,
+          recipientUsername: '@RecoverTargetUser',
+        });
+        await firestoreRepo.updateDoc<Order>('orders', ordTimeout.orderId, {
+          paymentStatus: 'paid',
+          fulfillmentStatus: 'paid',
+          grossRevenueUsdCents: 200,
+          providerFeeUsdCents: 0,
+        });
+        const paidTimeout = (await OrderService.getOrderById(ordTimeout.orderId))!;
+
+        await FulfillmentService.initiateFulfillment(paidTimeout, mockBot).catch(() => {});
+        assert.equal(postOrdersCount, 1);
+
+        const afterTimeout = (await OrderService.getOrderById(ordTimeout.orderId))!;
+        assert.equal(afterTimeout.mystarsCreateInFlight, true);
+
+        // Администратор нажимает «🔁 Восстановить / MyStars» (recoverProblemOrder) -> находится заказ через GET /v1/orders, POST /v1/orders НЕ вызывается повторно!
+        const recResult1 = await FulfillmentService.recoverProblemOrder({
+          orderId: ordTimeout.orderId,
+          bot: mockBot,
+          adminTelegramId: 777000111,
+        });
+        assert.equal(recResult1.action, 'synced_completed');
+        assert.equal(postOrdersCount, 1, 'При сверке после таймаута повторный POST /v1/orders не должен вызываться');
+        assert.ok(listOrdersCount >= 1 || getOrderCount >= 1);
+        assert.equal(recResult1.order.fulfillmentStatus, 'completed');
+        assert.equal(recResult1.order.mystarsOrderId, 'ms_timeout_reconciled_1');
+        assert.equal(recResult1.order.netProfitUsdCents, 58);
+
+        // Сценарий 2: Ошибка 429 / нехватка баланса MyStars -> заказ сохраняется -> после пополнения баланса MyStars восстанавливается без дублей
+        simulateTimeoutOnPost = false;
+        simulateInsufficientBalanceCap = true;
+        remoteOrderCreated = false;
+
+        const ordCap = await OrderService.createOrder({
+          telegramUser: buyer,
+          productId: 'stars_custom',
+          quantity: 100,
+          recipientUsername: '@RecoverTargetUser',
+        });
+        await firestoreRepo.updateDoc<Order>('orders', ordCap.orderId, {
+          paymentStatus: 'paid',
+          fulfillmentStatus: 'paid',
+          grossRevenueUsdCents: 200,
+          providerFeeUsdCents: 0,
+        });
+        const paidCap = (await OrderService.getOrderById(ordCap.orderId))!;
+
+        await FulfillmentService.initiateFulfillment(paidCap, mockBot).catch(() => {});
+        const afterCap = (await OrderService.getOrderById(ordCap.orderId))!;
+        assert.equal(afterCap.fulfillmentStatus, 'failed');
+        assert.equal(afterCap.mystarsCreateInFlight, false);
+
+        // Пополнили баланс MyStars -> запускаем безопасное восстановление
+        simulateInsufficientBalanceCap = false;
+        const recResult2 = await FulfillmentService.recoverProblemOrder({
+          orderId: ordCap.orderId,
+          bot: mockBot,
+          adminTelegramId: 777000111,
+        });
+        assert.ok(
+          recResult2.action === 'reinitiated' || recResult2.action === 'synced_completed',
+        );
+        assert.equal(recResult2.order.mystarsOrderId, 'ms_rec_after_topup_2');
+      } finally {
+        myStarsClient.setCredentialsOverride(null);
+        myStarsClient.resetHttpTransport();
+        FulfillmentService.resetMyStarsPollingState();
+      }
+
+      return 'Таймаут после POST /v1/orders и нехватка баланса MyStars безопасно восстанавливаются без потери заказа и без дублирования выдачи.';
+    },
+  );
+
+  await runTest(
+    'MS-USDT-FIX-01',
+    'Fulfillment',
+    'MyStars API Parser Fix (payment.amount_units = "usdt"): Строковое поле единицы измерения "usdt" / "ton" не парсится как число, денежные суммы строго проверяются (> 0), неизвестные валюты и пустые обязательные поля отклоняются',
+    async () => {
+      const client = new MyStarsClient();
+      client.setCredentialsOverride({
+        apiKey: 'ms_test_parser_usdt_fix_01',
+        apiBaseUrl: 'https://mystars.example/api',
+        paymentCurrency: 'usdt_ton',
+      });
+
+      try {
+        // 1. Ответ MyStars, где payment.amount_units === "usdt" + корректное числовое payment.amount + режим "usdt_ton"
+        client.setHttpTransport(async (req: HttpTransportRequest): Promise<HttpTransportResponse> => {
+          if (req.url.includes('/v1/orders?')) {
+            return {
+              status: 200,
+              ok: true,
+              json: {
+                orders: [
+                  {
+                    order_id: 'ms_prod_usdt_unit_1',
+                    status: 'awaiting_payment',
+                    type: 'stars',
+                    recipient_username: 'target_buyer',
+                    quantity: 50,
+                    currency: 'usdt_ton',
+                    created_at: '2026-11-27T06:00:00.000Z',
+                    updated_at: '2026-11-27T06:00:05.000Z',
+                    payment: {
+                      currency: 'usdt_ton',
+                      chain: 'ton',
+                      pay_to_address: 'UQD9xMyStarsPoolAddress0001',
+                      memo: 'ms_prod_usdt_unit_1',
+                      amount: '0.745000',
+                      amount_units: 'usdt',
+                      fee: {
+                        subtotal: '0.735000',
+                        processing_fee: '0.010000',
+                        total: '0.745000',
+                        currency: 'usdt_ton',
+                        description: 'MyStars USDT on TON fee',
+                      },
+                    },
+                  },
+                ],
+                next_cursor: null,
+              },
+            };
+          }
+          if (req.url.endsWith('/v1/orders') && req.method === 'POST') {
+            return {
+              status: 200,
+              ok: true,
+              json: {
+                order_id: 'ms_prod_usdt_unit_created',
+                status: 'created',
+                type: 'stars',
+                recipient_username: 'target_buyer',
+                quantity: 50,
+                payment: {
+                  currency: 'usdt_ton',
+                  chain: 'ton',
+                  pay_to_address: 'UQD9xMyStarsPoolAddress0001',
+                  memo: 'ms_prod_usdt_unit_created',
+                  amount: '0.745',
+                  amount_units: 'usdt',
+                  fee: {
+                    subtotal: '0.735',
+                    processing_fee: '0.01',
+                    total: '0.745',
+                    currency: 'usdt_ton',
+                  },
+                },
+                pricing: {
+                  currency: 'usdt',
+                  amount: '0.745',
+                },
+              },
+            };
+          }
+          throw new Error(`Unexpected URL: ${req.url}`);
+        });
+
+        const listRes = await client.listOrders({ limit: 10 });
+        assert.equal(listRes.orders.length, 1);
+        assert.equal(listRes.orders[0].order_id, 'ms_prod_usdt_unit_1');
+        assert.equal(listRes.orders[0].payment?.amount, '0.745000');
+        assert.equal(listRes.orders[0].payment?.amount_units, 'usdt');
+        assert.equal(listRes.orders[0].payment?.currency, 'usdt_ton');
+        assert.equal(
+          client.resolveAccountingCurrency({
+            currency: listRes.orders[0].payment?.currency,
+            amountUnits: listRes.orders[0].payment?.amount_units,
+            chain: listRes.orders[0].payment?.chain,
+            endpoint: 'GET /v1/orders',
+          }),
+          'usdt_ton',
+        );
+
+        const createdRes = await client.createOrder({
+          type: 'stars',
+          username: 'target_buyer',
+          quantity: 50,
+          paymentCurrency: 'usdt_ton',
+          idempotencyKey: 'fulfill_ord_test_usdt_unit',
+        });
+        assert.equal(createdRes.order_id, 'ms_prod_usdt_unit_created');
+        assert.equal(createdRes.payment.amount_units, 'usdt');
+        assert.equal(createdRes.payment.amount, '0.745');
+
+        // 2. Неизвестное значение валюты (например, "btc" или "rub") -> строгая ошибка валидации без молчаливой подстановки
+        client.setHttpTransport(async (): Promise<HttpTransportResponse> => ({
+          status: 200,
+          ok: true,
+          json: {
+            orders: [
+              {
+                order_id: 'ms_bad_curr_1',
+                status: 'created',
+                type: 'stars',
+                created_at: '2026-11-27T06:00:00.000Z',
+                payment: {
+                  currency: 'btc_lightning',
+                  chain: 'ton',
+                  pay_to_address: 'UQD9xMyStarsPoolAddress0001',
+                  memo: 'ms_bad_curr_1',
+                  amount: '0.745',
+                  amount_units: 'usdt',
+                },
+              },
+            ],
+          },
+        }));
+        await assert.rejects(
+          async () => client.listOrders(),
+          (err: unknown) =>
+            err instanceof MyStarsValidationError &&
+            err.message.includes('неизвестную валюту "btc_lightning"'),
+        );
+
+        // 3. Несовместимая комбинация currency="usdt_ton" и amount_units="ton" -> строгая ошибка валидации
+        client.setHttpTransport(async (): Promise<HttpTransportResponse> => ({
+          status: 200,
+          ok: true,
+          json: {
+            orders: [
+              {
+                order_id: 'ms_mismatch_unit_1',
+                status: 'created',
+                type: 'stars',
+                created_at: '2026-11-27T06:00:00.000Z',
+                payment: {
+                  currency: 'usdt_ton',
+                  chain: 'ton',
+                  pay_to_address: 'UQD9xMyStarsPoolAddress0001',
+                  memo: 'ms_mismatch_unit_1',
+                  amount: '0.745',
+                  amount_units: 'ton',
+                },
+              },
+            ],
+          },
+        }));
+        await assert.rejects(
+          async () => client.listOrders(),
+          (err: unknown) =>
+            err instanceof MyStarsValidationError &&
+            err.message.includes('поле payment.amount_units ("ton") противоречит валюте оплаты "usdt_ton"'),
+        );
+
+        // 4. Отсутствие обязательного поля (например, отсутствует payment.amount или order_id)
+        client.setHttpTransport(async (): Promise<HttpTransportResponse> => ({
+          status: 200,
+          ok: true,
+          json: {
+            orders: [
+              {
+                order_id: 'ms_missing_amount_1',
+                status: 'created',
+                type: 'stars',
+                created_at: '2026-11-27T06:00:00.000Z',
+                payment: {
+                  currency: 'usdt_ton',
+                  chain: 'ton',
+                  pay_to_address: 'UQD9xMyStarsPoolAddress0001',
+                  memo: 'ms_missing_amount_1',
+                  amount_units: 'usdt',
+                },
+              },
+            ],
+          },
+        }));
+        await assert.rejects(
+          async () => client.listOrders(),
+          (err: unknown) =>
+            err instanceof MyStarsValidationError &&
+            err.message.includes('payment.amount'),
+        );
+
+        client.setHttpTransport(async (): Promise<HttpTransportResponse> => ({
+          status: 200,
+          ok: true,
+          json: {
+            orders: [
+              {
+                status: 'created',
+                type: 'stars',
+                created_at: '2026-11-27T06:00:00.000Z',
+              },
+            ],
+          },
+        }));
+        await assert.rejects(
+          async () => client.listOrders(),
+          (err: unknown) =>
+            err instanceof MyStarsValidationError &&
+            err.message.includes('order_id'),
+        );
+
+        // 5. Некорректная денежная сумма (<= 0, "0", "-1.5" или "usdt" в поле денежной суммы payment.amount)
+        for (const invalidAmount of ['0', '-0.75', 'usdt', 'NaN', '']) {
+          client.setHttpTransport(async (): Promise<HttpTransportResponse> => ({
+            status: 200,
+            ok: true,
+            json: {
+              orders: [
+                {
+                  order_id: 'ms_bad_amount_1',
+                  status: 'created',
+                  type: 'stars',
+                  created_at: '2026-11-27T06:00:00.000Z',
+                  payment: {
+                    currency: 'usdt_ton',
+                    chain: 'ton',
+                    pay_to_address: 'UQD9xMyStarsPoolAddress0001',
+                    memo: 'ms_bad_amount_1',
+                    amount: invalidAmount,
+                    amount_units: 'usdt',
+                  },
+                },
+              ],
+            },
+          }));
+          await assert.rejects(
+            async () => client.listOrders(),
+            (err: unknown) =>
+              err instanceof MyStarsValidationError &&
+              err.message.includes('payment.amount'),
+          );
+        }
+      } finally {
+        client.setCredentialsOverride(null);
+        client.resetHttpTransport();
+      }
+
+      return 'MyStarsClient корректно разделяет строковую единицу измерения payment.amount_units="usdt" и денежную сумму payment.amount, проверяет режим usdt_ton и отвергает некорректные суммы/валюты.';
+    },
+  );
+
+  await runTest(
+    'MS-USDT-FIX-02',
+    'Fulfillment',
+    'Ambiguous POST Reconciliation with payment.amount_units = "usdt": Сценарии Found (без дубля POST), Not Found (с ключом идемпотентности и без него) и Multiple Matches (карантин manual review)',
+    async () => {
+      firestoreRepo.enableIsolatedTestMode(true);
+      FulfillmentService.resetAdapterToDefault();
+      FulfillmentService.resetMyStarsPollingState();
+
+      const mockBot = {
+        telegram: {
+          sendMessage: async () => ({ message_id: 1 }),
+        },
+      } as unknown as Telegraf<Context>;
+
+      const buyer = { id: 920401, username: 'UsdtReconBuyer', first_name: 'ReconUser' };
+      await UserService.upsertFromTelegram(buyer);
+
+      let postCount = 0;
+      let listMode: 'found_single' | 'not_found' | 'multiple_matches' = 'found_single';
+
+      const makeLiveUsdtPayment = (memo: string) => ({
+        currency: 'usdt_ton',
+        chain: 'ton',
+        pay_to_address: 'UQD9xMyStarsPoolAddress0002',
+        memo,
+        amount: '0.745000',
+        amount_units: 'usdt',
+        fee: {
+          subtotal: '0.735000',
+          processing_fee: '0.010000',
+          total: '0.745000',
+          currency: 'usdt_ton',
+          description: 'MyStars FaaS v1 USDT on TON',
+        },
+      });
+
+      myStarsClient.setCredentialsOverride({
+        apiKey: 'ms_test_recon_usdt_02',
+        apiBaseUrl: 'https://mystars.example/api',
+        paymentCurrency: 'usdt_ton',
+      });
+
+      myStarsClient.setHttpTransport(async (req: HttpTransportRequest): Promise<HttpTransportResponse> => {
+        if (req.url.endsWith('/v1/recipients/check')) {
+          return {
+            status: 200,
+            ok: true,
+            json: {
+              resolved: true,
+              eligible: true,
+              recipient_name: 'UsdtReconBuyer',
+            },
+          };
+        }
+        if (req.url.includes('/v1/orders?') && req.method === 'GET') {
+          const nowIso = new Date().toISOString();
+          if (listMode === 'not_found') {
+            return {
+              status: 200,
+              ok: true,
+              json: { orders: [], next_cursor: null },
+            };
+          }
+          if (listMode === 'multiple_matches') {
+            return {
+              status: 200,
+              ok: true,
+              json: {
+                orders: [
+                  {
+                    order_id: 'ms_dup_cand_1',
+                    status: 'processing',
+                    type: 'stars',
+                    recipient_username: 'UsdtReconBuyer',
+                    quantity: 50,
+                    currency: 'usdt_ton',
+                    created_at: nowIso,
+                    updated_at: nowIso,
+                    payment: makeLiveUsdtPayment('ms_dup_cand_1'),
+                  },
+                  {
+                    order_id: 'ms_dup_cand_2',
+                    status: 'processing',
+                    type: 'stars',
+                    recipient_username: 'UsdtReconBuyer',
+                    quantity: 50,
+                    currency: 'usdt_ton',
+                    created_at: nowIso,
+                    updated_at: nowIso,
+                    payment: makeLiveUsdtPayment('ms_dup_cand_2'),
+                  },
+                ],
+                next_cursor: null,
+              },
+            };
+          }
+          return {
+            status: 200,
+            ok: true,
+            json: {
+              orders: [
+                {
+                  order_id: 'ms_found_usdt_50',
+                  status: 'delivered',
+                  type: 'stars',
+                  recipient_username: 'UsdtReconBuyer',
+                  quantity: 50,
+                  currency: 'usdt_ton',
+                  created_at: nowIso,
+                  updated_at: nowIso,
+                  payment: makeLiveUsdtPayment('ms_found_usdt_50'),
+                  purchase_tx: 'tx_stars_50_delivered',
+                },
+              ],
+              next_cursor: null,
+            },
+          };
+        }
+        if (req.url.includes('/v1/orders/ms_found_usdt_50') && req.method === 'GET') {
+          const nowIso = new Date().toISOString();
+          return {
+            status: 200,
+            ok: true,
+            json: {
+              order_id: 'ms_found_usdt_50',
+              status: 'delivered',
+              type: 'stars',
+              recipient_username: 'UsdtReconBuyer',
+              quantity: 50,
+              currency: 'usdt_ton',
+              created_at: nowIso,
+              updated_at: nowIso,
+              payment: makeLiveUsdtPayment('ms_found_usdt_50'),
+              purchase_tx: 'tx_stars_50_delivered',
+            },
+          };
+        }
+        if (req.url.endsWith('/v1/orders') && req.method === 'POST') {
+          postCount += 1;
+          return {
+            status: 200,
+            ok: true,
+            json: {
+              order_id: `ms_new_post_${postCount}`,
+              status: 'delivered',
+              type: 'stars',
+              recipient_username: 'UsdtReconBuyer',
+              quantity: 50,
+              payment: makeLiveUsdtPayment(`ms_new_post_${postCount}`),
+              purchase_tx: `tx_new_post_${postCount}`,
+            },
+          };
+        }
+        throw new Error(`Unexpected URL in MS-USDT-FIX-02: ${req.url}`);
+      });
+
+      try {
+        // Сценарий A: Ambiguous POST -> GET /v1/orders (с payment.amount_units = "usdt") -> заказ найден -> привязка без повторного POST
+        listMode = 'found_single';
+        const nowIso = new Date().toISOString();
+        const ordFound = await OrderService.createOrder({
+          telegramUser: buyer,
+          productId: 'stars_custom',
+          quantity: 50,
+          recipientUsername: '@UsdtReconBuyer',
+        });
+        await firestoreRepo.updateDoc<Order>('orders', ordFound.orderId, {
+          paymentStatus: 'paid',
+          fulfillmentStatus: 'failed',
+          fulfillmentProvider: 'mystars',
+          fulfillmentIdempotencyKey: `fulfill_${ordFound.orderId}`,
+          fulfillmentStartedAt: nowIso,
+          fulfillmentAttempts: 1,
+          mystarsCreateInFlight: true,
+          mystarsAmbiguousPostAt: nowIso,
+          grossRevenueUsdCents: 100,
+          providerFeeUsdCents: 3,
+        });
+
+        const recFound = await FulfillmentService.recoverProblemOrder({
+          orderId: ordFound.orderId,
+          bot: mockBot,
+          adminTelegramId: 777000111,
+        });
+        assert.equal(recFound.action, 'synced_completed');
+        assert.equal(postCount, 0, 'При нахождении заказа в GET /v1/orders повторный POST /v1/orders не должен вызываться');
+        assert.equal(recFound.order.mystarsOrderId, 'ms_found_usdt_50');
+        assert.equal(recFound.order.fulfillmentStatus, 'completed');
+        assert.equal(recFound.order.mystarsCurrency, 'usdt_ton');
+        assert.equal(recFound.order.mystarsCostUsdCents, 75);
+        assert.equal(recFound.order.netProfitUsdCents, 22);
+
+        // Сценарий B: Ambiguous POST -> Несколько подходящих заказов в GET /v1/orders -> перевод в ручную проверку (quarantined_ambiguous)
+        listMode = 'multiple_matches';
+        const ordMulti = await OrderService.createOrder({
+          telegramUser: buyer,
+          productId: 'stars_custom',
+          quantity: 50,
+          recipientUsername: '@UsdtReconBuyer',
+        });
+        await firestoreRepo.updateDoc<Order>('orders', ordMulti.orderId, {
+          paymentStatus: 'paid',
+          fulfillmentStatus: 'failed',
+          fulfillmentProvider: 'mystars',
+          fulfillmentIdempotencyKey: `fulfill_${ordMulti.orderId}`,
+          fulfillmentStartedAt: nowIso,
+          fulfillmentAttempts: 1,
+          mystarsCreateInFlight: true,
+          mystarsAmbiguousPostAt: nowIso,
+        });
+
+        const recMulti = await FulfillmentService.recoverProblemOrder({
+          orderId: ordMulti.orderId,
+          bot: mockBot,
+          adminTelegramId: 777000111,
+        });
+        assert.equal(recMulti.action, 'quarantined_ambiguous');
+        assert.equal(postCount, 0, 'При нескольких подходящих заказах POST /v1/orders должен быть заблокирован');
+        assert.equal(recMulti.order.needsManualReconciliation, true);
+
+        // Сценарий C: Ambiguous POST -> Заказ не найден в GET /v1/orders, но отсутствует сохранённый fulfillmentIdempotencyKey -> карантин без POST
+        listMode = 'not_found';
+        const ordNoKey = await OrderService.createOrder({
+          telegramUser: buyer,
+          productId: 'stars_custom',
+          quantity: 50,
+          recipientUsername: '@UsdtReconBuyer',
+        });
+        await firestoreRepo.updateDoc<Order>('orders', ordNoKey.orderId, {
+          paymentStatus: 'paid',
+          fulfillmentStatus: 'failed',
+          fulfillmentProvider: 'mystars',
+          fulfillmentIdempotencyKey: undefined,
+          fulfillmentStartedAt: nowIso,
+          fulfillmentAttempts: 2,
+          mystarsCreateInFlight: true,
+          mystarsAmbiguousPostAt: nowIso,
+        });
+
+        const recNoKey = await FulfillmentService.recoverProblemOrder({
+          orderId: ordNoKey.orderId,
+          bot: mockBot,
+          adminTelegramId: 777000111,
+        });
+        assert.equal(recNoKey.action, 'quarantined_ambiguous');
+        assert.equal(postCount, 0, 'Без сохранённого ключа идемпотентности повторный POST после ambiguous-ошибки запрещён');
+        assert.equal(recNoKey.order.fulfillmentAttempts, 2, 'История попыток не должна сбрасываться');
+      } finally {
+        myStarsClient.setCredentialsOverride(null);
+        myStarsClient.resetHttpTransport();
+        FulfillmentService.resetMyStarsPollingState();
+      }
+
+      return 'Сверка ambiguous POST корректно обрабатывает found, multiple_matches и not_found с payment.amount_units = "usdt".';
+    },
+  );
+
+  await runTest(
+    'MS-USDT-FIX-03',
+    'Fulfillment',
+    'Production Incident Reproduction (Order ord_1795786752166_ykrtr, 50 Stars, CryptoBot $1.00, External Invoice 71494455, usdt_ton): Сверка без потери истории попыток и защита от двойной выдачи при рестарте сервера',
+    async () => {
+      firestoreRepo.enableIsolatedTestMode(true);
+      FulfillmentService.resetAdapterToDefault();
+      FulfillmentService.resetMyStarsPollingState();
+
+      let buyerMessagesSent = 0;
+      const mockBot = {
+        telegram: {
+          sendMessage: async (chatId: number | string) => {
+            if (Number(chatId) === 555714944) {
+              buyerMessagesSent += 1;
+            }
+            return { message_id: 101 };
+          },
+        },
+      } as unknown as Telegraf<Context>;
+
+      const prodOrderId = 'ord_1795786752166_ykrtr';
+      const prodPaymentId = 'pay_cb_71494455';
+      const externalInvoiceId = '71494455';
+      const incidentTimestamp = '2026-11-27T06:15:00.000Z';
+
+      // Создаём точное состояние проблемного заказа ord_1795786752166_ykrtr и его платежа CryptoBot (External Invoice 71494455)
+      await firestoreRepo.setDoc<PaymentRecord>('payments', prodPaymentId, {
+        paymentId: prodPaymentId,
+        orderId: prodOrderId,
+        userId: 'tg_555714944',
+        userTelegramId: 555714944,
+        provider: 'cryptobot',
+        providerPaymentId: externalInvoiceId,
+        totalAmount: 100,
+        expectedUsdCents: 100,
+        feeUsdCents: 3,
+        netUsdCents: 97,
+        expectedAmountStr: '1.00',
+        verifiedAmountStr: '1.00',
+        currency: 'USD',
+        invoicePayload: `ord:${prodOrderId}`,
+        payUrl: 'https://t.me/CryptoBot?start=IV71494455',
+        status: 'paid',
+        createdAt: incidentTimestamp,
+        updatedAt: incidentTimestamp,
+        paidAt: incidentTimestamp,
+      });
+
+      await firestoreRepo.setDoc<Order>('orders', prodOrderId, {
+        orderId: prodOrderId,
+        userId: 'tg_555714944',
+        userTelegramId: 555714944,
+        username: 'prod_stars_customer',
+        recipientUsername: 'prod_stars_customer',
+        productId: 'stars_50',
+        productName: '50 Telegram Stars ⭐',
+        category: 'stars',
+        quantity: 50,
+        unitPriceUsdCents: 2,
+        totalPrice: 100,
+        providerFeeUsdCents: 3,
+        totalPriceUsdCents: 100,
+        grossRevenueUsdCents: 100,
+        currency: 'USD',
+        paymentMethod: 'cryptobot',
+        activePaymentId: prodPaymentId,
+        externalInvoiceId,
+        paymentStatus: 'paid',
+        fulfillmentStatus: 'failed',
+        fulfillmentProvider: 'mystars',
+        fulfillmentIdempotencyKey: `fulfill_${prodOrderId}`,
+        fulfillmentAttempts: 1,
+        fulfillmentStartedAt: incidentTimestamp,
+        mystarsCreateInFlight: true,
+        mystarsAmbiguousPostAt: incidentTimestamp,
+        mystarsCurrency: 'usdt_ton',
+        needsManualReconciliation: true,
+        fulfillmentLastError:
+          'Некорректная схема ответа MyStars API (GET /v1/orders.orders[0]): поле payment.amount_units содержит некорректное числовое значение "usdt".',
+        createdAt: incidentTimestamp,
+        updatedAt: incidentTimestamp,
+      });
+
+      let postOrdersCalls = 0;
+      let remoteStatus: 'processing' | 'delivered' = 'processing';
+
+      const makeIncidentMyStarsOrder = () => ({
+        order_id: 'ms_live_71494455_50s',
+        status: remoteStatus,
+        type: 'stars',
+        recipient_username: 'prod_stars_customer',
+        quantity: 50,
+        currency: 'usdt_ton',
+        created_at: '2026-11-27T06:15:08.000Z',
+        updated_at: '2026-11-27T06:15:20.000Z',
+        payment: {
+          currency: 'usdt_ton',
+          chain: 'ton',
+          pay_to_address: 'UQMyStarsLivePoolAddress71494455',
+          memo: 'ms_live_71494455_50s',
+          amount: '0.745000',
+          amount_units: 'usdt',
+          fee: {
+            subtotal: '0.735000',
+            processing_fee: '0.010000',
+            total: '0.745000',
+            currency: 'usdt_ton',
+            description: 'MyStars USDT on TON fee',
+          },
+        },
+        ...(remoteStatus === 'delivered'
+          ? { purchase_tx: 'tx_fragment_71494455_delivered' }
+          : {}),
+      });
+
+      myStarsClient.setCredentialsOverride({
+        apiKey: 'ms_live_key_incident_test',
+        apiBaseUrl: 'https://mystars.example/api',
+        paymentCurrency: 'usdt_ton',
+      });
+
+      myStarsClient.setHttpTransport(async (req: HttpTransportRequest): Promise<HttpTransportResponse> => {
+        if (req.url.includes('/v1/orders?') && req.method === 'GET') {
+          return {
+            status: 200,
+            ok: true,
+            json: {
+              orders: [makeIncidentMyStarsOrder()],
+              next_cursor: null,
+            },
+          };
+        }
+        if (req.url.includes('/v1/orders/ms_live_71494455_50s') && req.method === 'GET') {
+          return {
+            status: 200,
+            ok: true,
+            json: makeIncidentMyStarsOrder(),
+          };
+        }
+        if (req.url.endsWith('/v1/orders') && req.method === 'POST') {
+          postOrdersCalls += 1;
+          throw new Error('POST /v1/orders must NEVER be called during read-only reconciliation or when order already exists');
+        }
+        throw new Error(`Unexpected URL in MS-USDT-FIX-03: ${req.url}`);
+      });
+
+      try {
+        // Шаг 1: Безопасная read-only сверка (reconcileOrderWithMyStars) пока заказ в MyStars ещё в статусе 'processing'.
+        // Заказ НЕ должен быть помечен как completed до подтверждения доставки MyStars!
+        const reconcileStep1 = await FulfillmentService.reconcileOrderWithMyStars({
+          orderId: prodOrderId,
+          bot: mockBot,
+          adminTelegramId: 777000111,
+        });
+
+        assert.equal(reconcileStep1.action, 'synced_processing');
+        assert.equal(postOrdersCalls, 0);
+        assert.equal(reconcileStep1.order.mystarsOrderId, 'ms_live_71494455_50s');
+        assert.equal(reconcileStep1.order.fulfillmentStatus, 'processing');
+        assert.equal(reconcileStep1.order.needsManualReconciliation, false);
+        assert.equal(reconcileStep1.order.mystarsCreateInFlight, false);
+        // История попыток, activePaymentId и external invoice строго сохранены
+        assert.equal(reconcileStep1.order.fulfillmentAttempts, 1);
+        assert.equal(reconcileStep1.order.activePaymentId, prodPaymentId);
+        const preservedPayment = await firestoreRepo.getDoc<PaymentRecord>('payments', prodPaymentId);
+        assert.equal(preservedPayment?.providerPaymentId, externalInvoiceId);
+
+        // Шаг 2: Имитируем перезапуск сервера (сброс in-memory кэшей и состояния воркера)
+        FulfillmentService.resetMyStarsPollingState();
+
+        // Шаг 3: MyStars завершает доставку 50 Stars -> фоновый polling или повторная сверка завершает заказ ровно один раз
+        remoteStatus = 'delivered';
+        const pollRes = await FulfillmentService.pollMyStarsOrders(mockBot);
+        assert.equal(pollRes.completed, 1);
+        assert.equal(postOrdersCalls, 0);
+
+        const completedOrd = (await OrderService.getOrderById(prodOrderId))!;
+        assert.equal(completedOrd.fulfillmentStatus, 'completed');
+        assert.equal(completedOrd.paymentStatus, 'completed');
+        assert.equal(completedOrd.mystarsOrderId, 'ms_live_71494455_50s');
+        assert.equal(completedOrd.mystarsPurchaseTx, 'tx_fragment_71494455_delivered');
+        assert.equal(completedOrd.fulfillmentAttempts, 1);
+        assert.equal(completedOrd.activePaymentId, prodPaymentId);
+        assert.equal(buyerMessagesSent, 1);
+
+        // Шаг 4: Повторная обработка того же заказа (initiateFulfillment + recoverProblemOrder + reconcileOrderWithMyStars)
+        // после завершения не создаёт повторную выдачу и не дублирует уведомление покупателю
+        const repeatInit = await FulfillmentService.initiateFulfillment(completedOrd, mockBot);
+        assert.equal(repeatInit.fulfillmentStatus, 'completed');
+        const repeatRecover = await FulfillmentService.recoverProblemOrder({
+          orderId: prodOrderId,
+          bot: mockBot,
+          adminTelegramId: 777000111,
+        });
+        assert.equal(repeatRecover.action, 'already_completed');
+        assert.equal(postOrdersCalls, 0);
+        assert.equal(buyerMessagesSent, 1, 'Покупатель не должен получать дублирующее уведомление о выдаче');
+      } finally {
+        myStarsClient.setCredentialsOverride(null);
+        myStarsClient.resetHttpTransport();
+        FulfillmentService.resetMyStarsPollingState();
+      }
+
+      return 'Проблемный заказ ord_1795786752166_ykrtr (Invoice 71494455, 50 Stars, $1.00, payment.amount_units="usdt") безопасно сверяется и завершается без повторного POST и с сохранением всей истории.';
     },
   );
 

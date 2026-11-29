@@ -3,7 +3,9 @@ import {
   AdminInteractiveSession,
   BalanceTopUpStatus,
   BotConnectionStatus,
+  Order,
   OrderStatus,
+  PaymentRecord,
   ProductCategory,
 } from '../../types.ts';
 import { CATEGORY_LABELS } from '../../constants.ts';
@@ -633,6 +635,20 @@ export function registerAdminHandlers(
     await safeRespondOrEdit(ctx, header, buildAdminOrdersKeyboard(orders));
   });
 
+  const loadOrderPaymentForCard = async (
+    order: Order,
+  ): Promise<PaymentRecord | null> => {
+    if (!order.activePaymentId) return null;
+    try {
+      return await firestoreRepo.getDoc<PaymentRecord>(
+        'payments',
+        order.activePaymentId,
+      );
+    } catch {
+      return null;
+    }
+  };
+
   // Карточка заказа для админа
   bot.action(/^adm:ord:([a-zA-Z0-9_-]+)$/, async (ctx) => {
     if (!(await ensureAdmin(ctx))) return;
@@ -645,11 +661,99 @@ export function registerAdminHandlers(
       return;
     }
 
+    const payment = await loadOrderPaymentForCard(order);
     await safeRespondOrEdit(
       ctx,
-      formatAdminOrderCard(order),
+      formatAdminOrderCard(order, payment),
       buildAdminOrderActionKeyboard(order),
     );
+  });
+
+  // Безопасная сверка заказа с MyStars (только GET /v1/orders и GET /v1/orders/{id}, без отправки POST /v1/orders)
+  bot.action(/^adm:ord_reconcile:([a-zA-Z0-9_-]+)$/, async (ctx) => {
+    if (!(await ensureAdmin(ctx))) return;
+    const orderId = ctx.match[1];
+    if (
+      isDuplicateCallbackClick(ctx.from!.id, `adm:ord_reconcile:${orderId}`, 2500)
+    ) {
+      return;
+    }
+
+    try {
+      const result = await FulfillmentService.reconcileOrderWithMyStars({
+        orderId,
+        bot,
+        adminTelegramId: ctx.from!.id,
+      });
+
+      await logAdminAudit(
+        ctx.from!.id,
+        orderId,
+        result.order.totalPrice,
+        `Сверка MyStars без POST (${result.action}): ${result.message.slice(0, 140)}`,
+      );
+
+      await safeAnswerCbQuery(
+        ctx,
+        result.message.slice(0, 190),
+        result.action === 'terminal_failure' ||
+          result.action === 'quarantined_ambiguous' ||
+          result.action === 'not_found_in_mystars',
+      );
+
+      const payment = await loadOrderPaymentForCard(result.order);
+      await safeRespondOrEdit(
+        ctx,
+        formatAdminOrderCard(result.order, payment),
+        buildAdminOrderActionKeyboard(result.order),
+      );
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      await safeAnswerCbQuery(ctx, msg.slice(0, 180), true);
+    }
+  });
+
+  // Безопасное восстановление / сверка и повтор выдачи заказа через MyStars без риска дублирования
+  bot.action(/^adm:ord_recover:([a-zA-Z0-9_-]+)$/, async (ctx) => {
+    if (!(await ensureAdmin(ctx))) return;
+    const orderId = ctx.match[1];
+    if (
+      isDuplicateCallbackClick(ctx.from!.id, `adm:ord_recover:${orderId}`, 2500)
+    ) {
+      return;
+    }
+
+    try {
+      const result = await FulfillmentService.recoverProblemOrder({
+        orderId,
+        bot,
+        adminTelegramId: ctx.from!.id,
+      });
+
+      await logAdminAudit(
+        ctx.from!.id,
+        orderId,
+        result.order.totalPrice,
+        `Восстановление MyStars (${result.action}): ${result.message.slice(0, 140)}`,
+      );
+
+      await safeAnswerCbQuery(
+        ctx,
+        result.message.slice(0, 190),
+        result.action === 'terminal_failure' ||
+          result.action === 'quarantined_ambiguous',
+      );
+
+      const payment = await loadOrderPaymentForCard(result.order);
+      await safeRespondOrEdit(
+        ctx,
+        formatAdminOrderCard(result.order, payment),
+        buildAdminOrderActionKeyboard(result.order),
+      );
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      await safeAnswerCbQuery(ctx, msg.slice(0, 180), true);
+    }
   });
 
   // Перевести заказ в статус processing («В обработке») — AUD-005: только для оплаченных заказов

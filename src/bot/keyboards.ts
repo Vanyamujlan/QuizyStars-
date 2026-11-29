@@ -874,6 +874,16 @@ export function buildAdminOrderActionKeyboard(order: Order) {
     rows.push(actionRow);
     rows.push([
       Markup.button.callback(
+        '🔍 Сверить с MyStars (без POST)',
+        `adm:ord_reconcile:${order.orderId}`,
+      ),
+    ]);
+    rows.push([
+      Markup.button.callback(
+        '🔁 Восстановить / MyStars',
+        `adm:ord_recover:${order.orderId}`,
+      ),
+      Markup.button.callback(
         '📝 Выдать с кодом',
         `adm:ord_note:${order.orderId}`,
       ),

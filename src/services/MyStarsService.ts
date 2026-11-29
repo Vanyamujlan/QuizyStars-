@@ -155,6 +155,9 @@ export interface MyStarsOrderRecord {
   currency?: string | null;
   payment_amount?: string | null;
   service_fee_usdt?: string | null;
+  idempotency_key?: string | null;
+  client_order_id?: string | null;
+  external_id?: string | null;
 }
 
 export interface MyStarsOrderPage {
@@ -403,6 +406,49 @@ export function usdtDecimalToUsdCents(usdtStr: string | undefined | null): numbe
   const num = Number(cleaned);
   if (!Number.isFinite(num) || num <= 0) return 0;
   return Math.ceil(num * 100 - 1e-9);
+}
+
+/**
+ * Computes net store profit in integer USD cents according to:
+ * Net Profit = Customer Payment - Payment Provider Fees - MyStars Cost - Other Fees
+ *
+ * Returns `undefined` if MyStars fulfillment cost is unknown or not positive,
+ * preventing fictitious profit calculations when fulfillment cost is unavailable.
+ */
+export function calculateOrderNetProfitUsdCents(params: {
+  customerPaymentUsdCents: number;
+  providerFeeUsdCents?: number;
+  mystarsCostUsdCents?: number | null;
+  otherFeesUsdCents?: number;
+}): number | undefined {
+  const {
+    customerPaymentUsdCents,
+    providerFeeUsdCents = 0,
+    mystarsCostUsdCents,
+    otherFeesUsdCents = 0,
+  } = params;
+  if (
+    typeof mystarsCostUsdCents !== 'number' ||
+    !Number.isFinite(mystarsCostUsdCents) ||
+    mystarsCostUsdCents <= 0
+  ) {
+    return undefined;
+  }
+  if (!Number.isFinite(customerPaymentUsdCents) || customerPaymentUsdCents <= 0) {
+    return undefined;
+  }
+  const safeProviderFee = Number.isFinite(providerFeeUsdCents)
+    ? Math.max(0, Math.trunc(providerFeeUsdCents))
+    : 0;
+  const safeOtherFees = Number.isFinite(otherFeesUsdCents)
+    ? Math.max(0, Math.trunc(otherFeesUsdCents))
+    : 0;
+  return (
+    Math.trunc(customerPaymentUsdCents) -
+    safeProviderFee -
+    Math.trunc(mystarsCostUsdCents) -
+    safeOtherFees
+  );
 }
 
 // MyStars FaaS v1 integration operates exclusively in Polling mode (GET /v1/orders/{order_id}).
@@ -846,6 +892,33 @@ export class MyStarsClient {
     return normalized;
   }
 
+  private validatePositiveNumericString(
+    value: unknown,
+    field: string,
+    endpoint: string,
+  ): string {
+    const normalized = this.validateNumericString(value, field, endpoint);
+    const parsed = Number(normalized);
+    if (!Number.isFinite(parsed) || parsed <= 0) {
+      throw new MyStarsValidationError({
+        message: `Некорректная схема ответа MyStars API (${endpoint}): поле ${field} должно содержать положительную денежную сумму (> 0), получено "${normalized.slice(0, 40)}".`,
+        endpoint,
+      });
+    }
+    return normalized;
+  }
+
+  private validateNullablePositiveNumericString(
+    value: unknown,
+    field: string,
+    endpoint: string,
+  ): string | null | undefined {
+    if (value === undefined || value === null) {
+      return value;
+    }
+    return this.validatePositiveNumericString(value, field, endpoint);
+  }
+
   private validateNullableNumericString(
     value: unknown,
     field: string,
@@ -855,6 +928,176 @@ export class MyStarsClient {
       return value;
     }
     return this.validateNumericString(value, field, endpoint);
+  }
+
+  private validateMyStarsCurrencyCode(
+    value: unknown,
+    field: string,
+    endpoint: string,
+  ): 'usdt_ton' | 'ton' | 'usdt' {
+    const str = this.validateNonEmptyString(value, field, endpoint);
+    if (str !== 'usdt_ton' && str !== 'ton' && str !== 'usdt') {
+      throw new MyStarsValidationError({
+        message: `Некорректная схема ответа MyStars API (${endpoint}): поле ${field} содержит неизвестную валюту "${str.slice(0, 40)}".`,
+        endpoint,
+      });
+    }
+    return str;
+  }
+
+  private validateNullableMyStarsCurrencyCode(
+    value: unknown,
+    field: string,
+    endpoint: string,
+  ): 'usdt_ton' | 'ton' | 'usdt' | null | undefined {
+    if (value === undefined || value === null) {
+      return value;
+    }
+    return this.validateMyStarsCurrencyCode(value, field, endpoint);
+  }
+
+  private validateMyStarsChain(
+    value: unknown,
+    field: string,
+    endpoint: string,
+  ): string {
+    const str = this.validateNonEmptyString(value, field, endpoint);
+    if (str !== 'ton') {
+      throw new MyStarsValidationError({
+        message: `Некорректная схема ответа MyStars API (${endpoint}): поле ${field} содержит неизвестную сеть "${str.slice(0, 40)}" (ожидалась "ton").`,
+        endpoint,
+      });
+    }
+    return str;
+  }
+
+  /**
+   * Validates `payment.amount_units` according to the actual MyStars FaaS v1 API schema:
+   * - In live MyStars API responses (`GET /v1/orders`, `GET /v1/orders/{id}`, `POST /v1/orders`),
+   *   `payment.amount_units` is a string unit identifier such as `"usdt"` (for `usdt_ton` / USDT on TON)
+   *   or `"ton"` (for native TON), or in raw base-unit payloads a non-negative integer string (`/^[1-9]\d*$/`).
+   * - Never converts `"usdt"` or `"ton"` via `Number()` / `parseFloat()`, and never treats `amount_units`
+   *   as a monetary amount.
+   * - Strictly verifies consistency between `payment.currency` and `payment.amount_units`.
+   */
+  private validatePaymentAmountUnits(
+    value: unknown,
+    currency: 'usdt_ton' | 'ton' | 'usdt',
+    field: string,
+    endpoint: string,
+  ): string {
+    const str = this.validateNonEmptyString(value, field, endpoint);
+    const isUsdtCurrency = currency === 'usdt_ton' || currency === 'usdt';
+    const isTonCurrency = currency === 'ton';
+    const isBaseUnitInt = /^[1-9]\d*$/.test(str);
+
+    if (isUsdtCurrency) {
+      if (
+        str === 'usdt' ||
+        str === 'usdt_ton' ||
+        str === 'micro_usdt' ||
+        isBaseUnitInt
+      ) {
+        return str;
+      }
+      if (str === 'ton' || str === 'nanoton') {
+        throw new MyStarsValidationError({
+          message: `Некорректная схема ответа MyStars API (${endpoint}): поле ${field} ("${str}") противоречит валюте оплаты "${currency}".`,
+          endpoint,
+        });
+      }
+    } else if (isTonCurrency) {
+      if (str === 'ton' || str === 'nanoton' || isBaseUnitInt) {
+        return str;
+      }
+      if (str === 'usdt' || str === 'usdt_ton' || str === 'micro_usdt') {
+        throw new MyStarsValidationError({
+          message: `Некорректная схема ответа MyStars API (${endpoint}): поле ${field} ("${str}") противоречит валюте оплаты "${currency}".`,
+          endpoint,
+        });
+      }
+    }
+
+    throw new MyStarsValidationError({
+      message: `Некорректная схема ответа MyStars API (${endpoint}): поле ${field} содержит неизвестный формат единиц оплаты "${str.slice(0, 40)}".`,
+      endpoint,
+    });
+  }
+
+  /**
+   * Resolves the canonical MyStars accounting currency mode (`'usdt_ton' | 'ton'`)
+   * from validated API fields without ever guessing or substituting an unconfirmed currency.
+   */
+  public resolveAccountingCurrency(params: {
+    currency?: string | null;
+    amountUnits?: string | null;
+    chain?: string | null;
+    fallbackCurrency?: 'usdt_ton' | 'ton';
+    endpoint: string;
+  }): 'usdt_ton' | 'ton' {
+    const rawCurrency =
+      typeof params.currency === 'string' && params.currency.trim()
+        ? params.currency.trim()
+        : undefined;
+    const rawUnits =
+      typeof params.amountUnits === 'string' && params.amountUnits.trim()
+        ? params.amountUnits.trim()
+        : undefined;
+    const rawChain =
+      typeof params.chain === 'string' && params.chain.trim()
+        ? params.chain.trim()
+        : undefined;
+
+    if (rawChain !== undefined && rawChain !== 'ton') {
+      throw new MyStarsValidationError({
+        message: `Некорректная схема ответа MyStars API (${params.endpoint}): неподдерживаемая сеть "${rawChain}".`,
+        endpoint: params.endpoint,
+      });
+    }
+
+    let resolved: 'usdt_ton' | 'ton' | undefined;
+    if (rawCurrency !== undefined) {
+      if (rawCurrency === 'usdt_ton' || rawCurrency === 'usdt') {
+        resolved = 'usdt_ton';
+      } else if (rawCurrency === 'ton') {
+        resolved = 'ton';
+      } else {
+        throw new MyStarsValidationError({
+          message: `Некорректная схема ответа MyStars API (${params.endpoint}): неизвестная валюта "${rawCurrency}".`,
+          endpoint: params.endpoint,
+        });
+      }
+    }
+
+    if (rawUnits !== undefined && !/^[1-9]\d*$/.test(rawUnits)) {
+      if (rawUnits === 'usdt' || rawUnits === 'usdt_ton' || rawUnits === 'micro_usdt') {
+        if (resolved === 'ton') {
+          throw new MyStarsValidationError({
+            message: `Некорректная схема ответа MyStars API (${params.endpoint}): единицы оплаты "${rawUnits}" противоречат валюте "${rawCurrency}".`,
+            endpoint: params.endpoint,
+          });
+        }
+        resolved = 'usdt_ton';
+      } else if (rawUnits === 'ton' || rawUnits === 'nanoton') {
+        if (resolved === 'usdt_ton') {
+          throw new MyStarsValidationError({
+            message: `Некорректная схема ответа MyStars API (${params.endpoint}): единицы оплаты "${rawUnits}" противоречат валюте "${rawCurrency}".`,
+            endpoint: params.endpoint,
+          });
+        }
+        resolved = 'ton';
+      } else {
+        throw new MyStarsValidationError({
+          message: `Некорректная схема ответа MyStars API (${params.endpoint}): неизвестные единицы оплаты "${rawUnits}".`,
+          endpoint: params.endpoint,
+        });
+      }
+    }
+
+    if (resolved) {
+      return resolved;
+    }
+    return params.fallbackCurrency ?? this.getCredentials().paymentCurrency;
   }
 
   private validateNullablePositiveInt(
@@ -894,14 +1137,22 @@ export class MyStarsClient {
     endpoint: string,
   ): MyStarsFeeBreakdown {
     const rec = this.ensurePlainObject(raw, `${endpoint}.${field}`);
-    const subtotal = this.validateNumericString(rec.subtotal, `${field}.subtotal`, endpoint);
+    const subtotal = this.validatePositiveNumericString(
+      rec.subtotal,
+      `${field}.subtotal`,
+      endpoint,
+    );
     const processing_fee = this.validateNumericString(
       rec.processing_fee,
       `${field}.processing_fee`,
       endpoint,
     );
-    const total = this.validateNumericString(rec.total, `${field}.total`, endpoint);
-    const currency = this.validateNonEmptyString(rec.currency, `${field}.currency`, endpoint);
+    const total = this.validatePositiveNumericString(rec.total, `${field}.total`, endpoint);
+    const currency = this.validateMyStarsCurrencyCode(
+      rec.currency,
+      `${field}.currency`,
+      endpoint,
+    );
     const description =
       rec.description === undefined
         ? ''
@@ -928,13 +1179,47 @@ export class MyStarsClient {
     raw: unknown,
     field: string,
     endpoint: string,
+    fallbackCurrency?: 'usdt_ton' | 'ton' | 'usdt' | null,
   ): MyStarsPaymentInstruction {
     const rec = this.ensurePlainObject(raw, `${endpoint}.${field}`);
-    const currency = this.validateNonEmptyString(rec.currency, `${field}.currency`, endpoint);
-    const chain = this.validateNonEmptyString(rec.chain, `${field}.chain`, endpoint);
-    const amount = this.validateNumericString(rec.amount, `${field}.amount`, endpoint);
-    const amount_units = this.validateNumericString(
+    const chain = this.validateMyStarsChain(rec.chain, `${field}.chain`, endpoint);
+    const amount = this.validatePositiveNumericString(
+      rec.amount,
+      `${field}.amount`,
+      endpoint,
+    );
+
+    let currency: 'usdt_ton' | 'ton' | 'usdt';
+    if (rec.currency !== undefined && rec.currency !== null) {
+      currency = this.validateMyStarsCurrencyCode(
+        rec.currency,
+        `${field}.currency`,
+        endpoint,
+      );
+    } else if (fallbackCurrency) {
+      currency = fallbackCurrency;
+    } else if (typeof rec.amount_units === 'string') {
+      const unitsTrimmed = rec.amount_units.trim();
+      if (unitsTrimmed === 'usdt' || unitsTrimmed === 'usdt_ton' || unitsTrimmed === 'micro_usdt') {
+        currency = 'usdt_ton';
+      } else if (unitsTrimmed === 'ton' || unitsTrimmed === 'nanoton') {
+        currency = 'ton';
+      } else {
+        throw new MyStarsValidationError({
+          message: `Некорректная схема ответа MyStars API (${endpoint}): отсутствует обязательное поле ${field}.currency.`,
+          endpoint,
+        });
+      }
+    } else {
+      throw new MyStarsValidationError({
+        message: `Некорректная схема ответа MyStars API (${endpoint}): отсутствует обязательное поле ${field}.currency.`,
+        endpoint,
+      });
+    }
+
+    const amount_units = this.validatePaymentAmountUnits(
       rec.amount_units,
+      currency,
       `${field}.amount_units`,
       endpoint,
     );
@@ -948,6 +1233,17 @@ export class MyStarsClient {
       rec.fee === undefined || rec.fee === null
         ? (rec.fee as null | undefined)
         : this.validateFeeBreakdown(rec.fee, `${field}.fee`, endpoint);
+
+    if (fee) {
+      const paymentMode = currency === 'ton' ? 'ton' : 'usdt_ton';
+      const feeMode = fee.currency === 'ton' ? 'ton' : 'usdt_ton';
+      if (paymentMode !== feeMode) {
+        throw new MyStarsValidationError({
+          message: `Некорректная схема ответа MyStars API (${endpoint}): валюта комиссии ${field}.fee.currency ("${fee.currency}") противоречит валюте платежа ${field}.currency ("${currency}").`,
+          endpoint,
+        });
+      }
+    }
 
     return {
       currency,
@@ -981,8 +1277,8 @@ export class MyStarsClient {
     return list.map((item, idx) => {
       const itemRec = this.ensurePlainObject(item, `${endpoint}[${idx}]`);
       return {
-        code: this.validateNonEmptyString(itemRec.code, `[${idx}].code`, endpoint),
-        chain: this.validateNonEmptyString(itemRec.chain, `[${idx}].chain`, endpoint),
+        code: this.validateMyStarsCurrencyCode(itemRec.code, `[${idx}].code`, endpoint),
+        chain: this.validateMyStarsChain(itemRec.chain, `[${idx}].chain`, endpoint),
         name: this.validateNonEmptyString(itemRec.name, `[${idx}].name`, endpoint),
       };
     });
@@ -1066,15 +1362,15 @@ export class MyStarsClient {
   private validatePricingResponse(raw: unknown, endpoint: string): MyStarsPricingQuote {
     const rec = this.ensurePlainObject(raw, endpoint);
     const type = this.validateProductType(rec.type, 'type', endpoint);
-    const amount = this.validateNumericString(rec.amount, 'amount', endpoint);
-    const currency = this.validateNonEmptyString(rec.currency, 'currency', endpoint);
+    const amount = this.validatePositiveNumericString(rec.amount, 'amount', endpoint);
+    const currency = this.validateMyStarsCurrencyCode(rec.currency, 'currency', endpoint);
     const quantity = this.validateNullablePositiveInt(rec.quantity, 'quantity', endpoint);
     const months = this.validateNullablePositiveInt(rec.months, 'months', endpoint);
     const fee =
       rec.fee === undefined || rec.fee === null
         ? (rec.fee as null | undefined)
         : this.validateFeeBreakdown(rec.fee, 'fee', endpoint);
-    const usdt_per_ton = this.validateNullableNumericString(
+    const usdt_per_ton = this.validateNullablePositiveNumericString(
       rec.usdt_per_ton,
       'usdt_per_ton',
       endpoint,
@@ -1174,13 +1470,24 @@ export class MyStarsClient {
       });
     }
 
+    const topLevelCurrency = this.validateNullableMyStarsCurrencyCode(
+      rec.currency,
+      'currency',
+      endpoint,
+    );
+
     let payment: MyStarsPaymentInstruction;
     if (rec.payment !== undefined && rec.payment !== null) {
-      payment = this.validatePaymentInstruction(rec.payment, 'payment', endpoint);
+      payment = this.validatePaymentInstruction(
+        rec.payment,
+        'payment',
+        endpoint,
+        topLevelCurrency,
+      );
     } else {
       // Documented flat response variant (currency + payment_amount + optional pay_to_address/payment_memo/service_fee_usdt)
-      const flatCurrency = this.validateNonEmptyString(rec.currency, 'currency', endpoint);
-      const flatAmount = this.validateNumericString(
+      const flatCurrency = this.validateMyStarsCurrencyCode(rec.currency, 'currency', endpoint);
+      const flatAmount = this.validatePositiveNumericString(
         rec.payment_amount,
         'payment_amount',
         endpoint,
@@ -1200,7 +1507,7 @@ export class MyStarsClient {
         'service_fee_usdt',
         endpoint,
       );
-      const flatSubtotal = this.validateNullableNumericString(
+      const flatSubtotal = this.validateNullablePositiveNumericString(
         rec.fragment_cost_usdt,
         'fragment_cost_usdt',
         endpoint,
@@ -1209,7 +1516,7 @@ export class MyStarsClient {
         currency: flatCurrency,
         chain: 'ton',
         amount: flatAmount,
-        amount_units: flatAmount,
+        amount_units: flatCurrency === 'ton' ? 'ton' : 'usdt',
         ...(flatPayTo !== undefined ? { pay_to_address: flatPayTo } : {}),
         ...(flatMemo !== undefined ? { memo: flatMemo } : {}),
         ...(flatServiceFee !== undefined && flatServiceFee !== null
@@ -1253,14 +1560,28 @@ export class MyStarsClient {
         ? created_at
         : this.validateNonEmptyString(rec.updated_at, 'updated_at', endpoint);
 
-    const recipient_username = this.validateNullableString(
+    let recipient_username = this.validateNullableString(
       rec.recipient_username,
       'recipient_username',
       endpoint,
     );
+    if (
+      recipient_username === undefined &&
+      rec.recipient &&
+      typeof rec.recipient === 'object' &&
+      !Array.isArray(rec.recipient)
+    ) {
+      const nestedRecipient = rec.recipient as Record<string, unknown>;
+      recipient_username = this.validateNullableString(
+        nestedRecipient.username,
+        'recipient.username',
+        endpoint,
+      );
+    }
+
     const quantity = this.validateNullablePositiveInt(rec.quantity, 'quantity', endpoint);
     const months = this.validateNullablePositiveInt(rec.months, 'months', endpoint);
-    const amount_ton = this.validateNullableNumericString(
+    const amount_ton = this.validateNullablePositiveNumericString(
       rec.amount_ton,
       'amount_ton',
       endpoint,
@@ -1279,12 +1600,16 @@ export class MyStarsClient {
       endpoint,
     );
     const expires_at = this.validateNullableString(rec.expires_at, 'expires_at', endpoint);
+    const currency = this.validateNullableMyStarsCurrencyCode(
+      rec.currency,
+      'currency',
+      endpoint,
+    );
     const payment =
       rec.payment === undefined || rec.payment === null
         ? (rec.payment as null | undefined)
-        : this.validatePaymentInstruction(rec.payment, 'payment', endpoint);
-    const currency = this.validateNullableString(rec.currency, 'currency', endpoint);
-    const payment_amount = this.validateNullableNumericString(
+        : this.validatePaymentInstruction(rec.payment, 'payment', endpoint, currency);
+    const payment_amount = this.validateNullablePositiveNumericString(
       rec.payment_amount,
       'payment_amount',
       endpoint,
@@ -1292,6 +1617,21 @@ export class MyStarsClient {
     const service_fee_usdt = this.validateNullableNumericString(
       rec.service_fee_usdt,
       'service_fee_usdt',
+      endpoint,
+    );
+    const idempotency_key = this.validateNullableString(
+      rec.idempotency_key,
+      'idempotency_key',
+      endpoint,
+    );
+    const client_order_id = this.validateNullableString(
+      rec.client_order_id,
+      'client_order_id',
+      endpoint,
+    );
+    const external_id = this.validateNullableString(
+      rec.external_id,
+      'external_id',
       endpoint,
     );
 
@@ -1315,6 +1655,9 @@ export class MyStarsClient {
       ...(currency !== undefined ? { currency } : {}),
       ...(payment_amount !== undefined ? { payment_amount } : {}),
       ...(service_fee_usdt !== undefined ? { service_fee_usdt } : {}),
+      ...(idempotency_key !== undefined ? { idempotency_key } : {}),
+      ...(client_order_id !== undefined ? { client_order_id } : {}),
+      ...(external_id !== undefined ? { external_id } : {}),
     };
   }
 
@@ -1680,25 +2023,67 @@ export class MyStarsFulfillmentAdapter implements FulfillmentProviderAdapter {
 
   private computeOrderPnLUpdates(params: {
     order: Order;
-    wholesaleTotalUsdt: string;
-    processingFeeUsdt?: string;
+    wholesaleTotalUsdt?: string | null;
+    processingFeeUsdt?: string | null;
     currency: 'usdt_ton' | 'ton';
   }): Partial<Order> {
-    const grossRevenueUsdCents = params.order.grossRevenueUsdCents ?? params.order.totalPriceUsdCents;
+    const grossRevenueUsdCents =
+      params.order.grossRevenueUsdCents ??
+      params.order.totalPriceUsdCents ??
+      params.order.totalPrice;
     const providerFeeUsdCents = params.order.providerFeeUsdCents ?? 0;
-    const mystarsCostUsdCents = usdtDecimalToUsdCents(params.wholesaleTotalUsdt);
-    const tonNetworkFeeUsdCents = usdtDecimalToUsdCents(params.processingFeeUsdt);
+
+    // Only compute USD cents cost and profit when MyStars cost is quoted in USDT (usdt_ton) and > 0
+    const isUsdtCostKnown =
+      params.currency === 'usdt_ton' &&
+      typeof params.wholesaleTotalUsdt === 'string' &&
+      params.wholesaleTotalUsdt.trim().length > 0;
+    const mystarsCostUsdCents = isUsdtCostKnown
+      ? usdtDecimalToUsdCents(params.wholesaleTotalUsdt)
+      : 0;
+    const tonNetworkFeeUsdCents =
+      params.currency === 'usdt_ton'
+        ? usdtDecimalToUsdCents(params.processingFeeUsdt)
+        : 0;
+
+    if (mystarsCostUsdCents <= 0) {
+      return {
+        grossRevenueUsdCents,
+        providerFeeUsdCents,
+        mystarsCurrency: params.currency,
+      };
+    }
+
+    // note: wholesaleTotalUsdt from MyStars (payment.fee.total or payment.amount) already includes processing_fee
+    const baseMyStarsCostCents = Math.max(
+      0,
+      mystarsCostUsdCents - tonNetworkFeeUsdCents,
+    );
     const netProfitUsdCents =
-      grossRevenueUsdCents - providerFeeUsdCents - mystarsCostUsdCents;
+      baseMyStarsCostCents > 0
+        ? calculateOrderNetProfitUsdCents({
+            customerPaymentUsdCents: grossRevenueUsdCents,
+            providerFeeUsdCents,
+            mystarsCostUsdCents: baseMyStarsCostCents,
+            otherFeesUsdCents: tonNetworkFeeUsdCents,
+          })
+        : calculateOrderNetProfitUsdCents({
+            customerPaymentUsdCents: grossRevenueUsdCents,
+            providerFeeUsdCents,
+            mystarsCostUsdCents,
+            otherFeesUsdCents: 0,
+          });
 
     return {
       grossRevenueUsdCents,
       providerFeeUsdCents,
       mystarsCurrency: params.currency,
-      mystarsWholesaleCostUsdt: params.wholesaleTotalUsdt,
+      ...(params.wholesaleTotalUsdt
+        ? { mystarsWholesaleCostUsdt: params.wholesaleTotalUsdt }
+        : {}),
       mystarsCostUsdCents,
       tonNetworkFeeUsdCents,
-      netProfitUsdCents,
+      ...(netProfitUsdCents !== undefined ? { netProfitUsdCents } : {}),
     };
   }
 
@@ -1787,6 +2172,33 @@ export class MyStarsFulfillmentAdapter implements FulfillmentProviderAdapter {
     const maxPages = Math.max(1, options?.maxPages ?? 10);
     const pageLimit = Math.max(1, Math.min(100, options?.pageLimit ?? 50));
 
+    // Pre-fetch already linked mystarsOrderIds in Firestore so we never falsely attribute
+    // a MyStars order that already belongs to a different local Order (e.g. a user buying
+    // the same package twice within the 60s window).
+    const alreadyLinkedMyStarsIds = new Set<string>();
+    try {
+      const sameUserOrders = await firestoreRepo.queryDocs<Order>('orders', {
+        where: [{ field: 'userId', op: '==', value: order.userId }],
+        limit: 100,
+      });
+      for (const other of sameUserOrders) {
+        if (other.orderId !== order.orderId) {
+          const otherMsId = this.resolveMyStarsExternalOrderId(other);
+          if (otherMsId) {
+            alreadyLinkedMyStarsIds.add(otherMsId);
+          }
+        }
+      }
+    } catch {
+      // Non-fatal: continue with API-side reconciliation checks if Firestore query fails
+    }
+
+    const expectedIdempotencyKey = (
+      order.fulfillmentIdempotencyKey || `fulfill_${order.orderId}`
+    ).trim();
+    const expectedOrderId = order.orderId.trim();
+    const expectedCurrency = order.mystarsCurrency || 'usdt_ton';
+
     let cursor: string | undefined;
     const seenCursors = new Set<string>();
     const seenOrderIds = new Set<string>();
@@ -1803,6 +2215,36 @@ export class MyStarsFulfillmentAdapter implements FulfillmentProviderAdapter {
       for (const item of page.orders) {
         if (seenOrderIds.has(item.order_id)) continue;
         seenOrderIds.add(item.order_id);
+
+        // Exclude orders already linked to another local Order in Firestore
+        if (alreadyLinkedMyStarsIds.has(item.order_id)) continue;
+
+        // If the MyStars order record returns explicit correlation keys, verify they do not
+        // belong to a different local order.
+        if (
+          typeof item.idempotency_key === 'string' &&
+          item.idempotency_key.trim().length > 0 &&
+          item.idempotency_key.trim() !== expectedIdempotencyKey &&
+          item.idempotency_key.trim() !== expectedOrderId
+        ) {
+          continue;
+        }
+        if (
+          typeof item.client_order_id === 'string' &&
+          item.client_order_id.trim().length > 0 &&
+          item.client_order_id.trim() !== expectedOrderId &&
+          item.client_order_id.trim() !== expectedIdempotencyKey
+        ) {
+          continue;
+        }
+        if (
+          typeof item.external_id === 'string' &&
+          item.external_id.trim().length > 0 &&
+          item.external_id.trim() !== expectedOrderId &&
+          item.external_id.trim() !== expectedIdempotencyKey
+        ) {
+          continue;
+        }
 
         if (item.type !== order.category) continue;
 
@@ -1840,12 +2282,37 @@ export class MyStarsFulfillmentAdapter implements FulfillmentProviderAdapter {
           } else {
             hasMissingSignal = true;
           }
+          // Contradictory parameter check: stars order must not have premium months set
+          if (item.months !== undefined && item.months !== null && Number(item.months) > 0) {
+            hasMissingSignal = true;
+          }
         } else {
           if (item.months !== undefined && item.months !== null) {
             if (Number(item.months) !== expectedMonths) {
               continue;
             }
           } else {
+            hasMissingSignal = true;
+          }
+          // Contradictory parameter check: premium order must not have stars quantity set
+          if (item.quantity !== undefined && item.quantity !== null && Number(item.quantity) > 0) {
+            hasMissingSignal = true;
+          }
+        }
+
+        // 4. Validate currency / accounting consistency on candidate if present
+        if (!hasMissingSignal) {
+          try {
+            const candidateCurrency = this.client.resolveAccountingCurrency({
+              currency: item.payment?.currency ?? item.currency,
+              amountUnits: item.payment?.amount_units,
+              chain: item.payment?.chain,
+              endpoint: 'GET /v1/orders',
+            });
+            if (expectedCurrency && candidateCurrency !== expectedCurrency) {
+              hasMissingSignal = true;
+            }
+          } catch {
             hasMissingSignal = true;
           }
         }
@@ -1886,7 +2353,7 @@ export class MyStarsFulfillmentAdapter implements FulfillmentProviderAdapter {
     if (incompleteCandidates > 0) {
       return {
         status: 'insufficient_data',
-        reason: `В GET /v1/orders найдены кандидаты (${incompleteCandidates}) с неполными данными (отсутствует recipient_username, quantity/months или валидный created_at). Автоповтор POST /v1/orders заблокирован для защиты от дублирования.`,
+        reason: `В GET /v1/orders найдены кандидаты (${incompleteCandidates}) с неполными или противоречивыми данными (отсутствует recipient_username, quantity/months, валидный created_at или не совпадает валюта учёта). Автоповтор POST /v1/orders заблокирован для защиты от дублирования.`,
         incompleteCount: incompleteCandidates,
         pagesScanned,
       };
@@ -1907,13 +2374,55 @@ export class MyStarsFulfillmentAdapter implements FulfillmentProviderAdapter {
       const matched = confirmedMatches[0];
       const resolvedId = matched.order_id;
       const resolvedStatus = (matched.status || '').toLowerCase();
-      await this.persistMyStarsOrderMetadata(order, {
+      const matchedPayment = matched.payment ?? undefined;
+      const wholesaleTotalUsdt =
+        matchedPayment?.fee?.total ||
+        matchedPayment?.amount ||
+        matched.payment_amount ||
+        undefined;
+      const processingFeeUsdt =
+        matchedPayment?.fee?.processing_fee ||
+        matched.service_fee_usdt ||
+        undefined;
+      const matchedCurrency: 'usdt_ton' | 'ton' =
+        this.client.resolveAccountingCurrency({
+          currency: matchedPayment?.currency ?? matched.currency,
+          amountUnits: matchedPayment?.amount_units,
+          chain: matchedPayment?.chain,
+          endpoint: 'GET /v1/orders',
+        });
+      const pnlUpdates = wholesaleTotalUsdt
+        ? this.computeOrderPnLUpdates({
+            order,
+            wholesaleTotalUsdt,
+            processingFeeUsdt,
+            currency: matchedCurrency,
+          })
+        : { mystarsCurrency: matchedCurrency };
+      const metadataUpdates: Partial<Order> = {
+        ...pnlUpdates,
         mystarsOrderId: resolvedId,
         externalExecutionReference: resolvedId,
         mystarsOrderStatus: resolvedStatus,
         mystarsCreateInFlight: false,
         mystarsAmbiguousPostAt: undefined,
-      });
+        ...(matchedPayment?.pay_to_address
+          ? { mystarsPayToAddress: matchedPayment.pay_to_address }
+          : {}),
+        ...(matchedPayment?.memo
+          ? { mystarsPaymentMemo: matchedPayment.memo }
+          : {}),
+        ...(matchedPayment?.amount || wholesaleTotalUsdt
+          ? { mystarsPaymentAmountUsdt: matchedPayment?.amount || wholesaleTotalUsdt }
+          : {}),
+        ...(matched.expires_at ? { mystarsExpiresAt: matched.expires_at } : {}),
+        ...(matched.purchase_tx ? { mystarsPurchaseTx: matched.purchase_tx } : {}),
+        ...(matched.payment_tx ? { mystarsPaymentTx: matched.payment_tx } : {}),
+        ...(matched.reversal_tx ? { mystarsReversalTx: matched.reversal_tx } : {}),
+        ...(matched.failure_reason ? { mystarsFailureReason: matched.failure_reason } : {}),
+      };
+      Object.assign(order, metadataUpdates);
+      await this.persistMyStarsOrderMetadata(order, metadataUpdates);
       return {
         status: 'found',
         mystarsOrderId: resolvedId,
@@ -1961,9 +2470,12 @@ export class MyStarsFulfillmentAdapter implements FulfillmentProviderAdapter {
       remoteOrder.service_fee_usdt ||
       undefined;
     const remoteCurrency: 'usdt_ton' | 'ton' =
-      remoteOrder.currency === 'ton' || remotePayment?.currency === 'ton'
-        ? 'ton'
-        : 'usdt_ton';
+      this.client.resolveAccountingCurrency({
+        currency: remotePayment?.currency ?? remoteOrder.currency,
+        amountUnits: remotePayment?.amount_units,
+        chain: remotePayment?.chain,
+        endpoint: `GET /v1/orders/${mystarsOrderId}`,
+      });
 
     const pnlUpdates = wholesaleTotalUsdt
       ? this.computeOrderPnLUpdates({
@@ -1972,10 +2484,10 @@ export class MyStarsFulfillmentAdapter implements FulfillmentProviderAdapter {
           processingFeeUsdt,
           currency: remoteCurrency,
         })
-      : {};
+      : { mystarsCurrency: remoteCurrency };
 
     const nowIso = new Date().toISOString();
-    await this.persistMyStarsOrderMetadata(order, {
+    const metadataUpdates: Partial<Order> = {
       ...pnlUpdates,
       mystarsOrderId: resolvedOrderId,
       mystarsOrderStatus: status,
@@ -1984,12 +2496,24 @@ export class MyStarsFulfillmentAdapter implements FulfillmentProviderAdapter {
       mystarsLastPollError: undefined,
       mystarsCreateInFlight: false,
       mystarsAmbiguousPostAt: undefined,
+      ...(remotePayment?.pay_to_address
+        ? { mystarsPayToAddress: remotePayment.pay_to_address }
+        : {}),
+      ...(remotePayment?.memo
+        ? { mystarsPaymentMemo: remotePayment.memo }
+        : {}),
+      ...(remotePayment?.amount || wholesaleTotalUsdt
+        ? { mystarsPaymentAmountUsdt: remotePayment?.amount || wholesaleTotalUsdt }
+        : {}),
+      ...(remoteOrder.expires_at ? { mystarsExpiresAt: remoteOrder.expires_at } : {}),
       ...(remoteOrder.purchase_tx ? { mystarsPurchaseTx: remoteOrder.purchase_tx } : {}),
       ...(remoteOrder.payment_tx ? { mystarsPaymentTx: remoteOrder.payment_tx } : {}),
       ...(remoteOrder.reversal_tx ? { mystarsReversalTx: remoteOrder.reversal_tx } : {}),
       ...(remoteOrder.failure_reason ? { mystarsFailureReason: remoteOrder.failure_reason } : {}),
       ...(isUnknownStatus ? { mystarsUnknownStatusSeen: status } : {}),
-    });
+    };
+    Object.assign(order, metadataUpdates);
+    await this.persistMyStarsOrderMetadata(order, metadataUpdates);
 
     if (isUnknownStatus) {
       console.warn(
@@ -2186,7 +2710,12 @@ export class MyStarsFulfillmentAdapter implements FulfillmentProviderAdapter {
     const isUnknownStatus = !MYSTARS_KNOWN_STATUSES.has(status);
     const payment = created.payment;
     const resolvedCurrency: 'usdt_ton' | 'ton' =
-      payment.currency === 'ton' ? 'ton' : 'usdt_ton';
+      this.client.resolveAccountingCurrency({
+        currency: payment.currency,
+        amountUnits: payment.amount_units,
+        chain: payment.chain,
+        endpoint: 'POST /v1/orders',
+      });
 
     const wholesaleTotalUsdt = payment.fee?.total || payment.amount || '0';
     const processingFeeUsdt = payment.fee?.processing_fee || '0';

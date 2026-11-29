@@ -844,7 +844,70 @@ export function formatPaySupportMessage(): string {
   ].join('\n');
 }
 
-export function formatAdminOrderCard(order: Order): string {
+export function formatAdminOrderCard(
+  order: Order,
+  payment?: PaymentRecord | null,
+): string {
+  const grossRevenueCents =
+    order.grossRevenueUsdCents ?? order.totalPriceUsdCents ?? order.totalPrice;
+  const providerFeeCents = order.providerFeeUsdCents ?? 0;
+  const serviceFeeCents = order.tonNetworkFeeUsdCents ?? 0;
+  const hasKnownMyStarsCost =
+    typeof order.mystarsCostUsdCents === 'number' &&
+    Number.isFinite(order.mystarsCostUsdCents) &&
+    order.mystarsCostUsdCents > 0;
+  const hasKnownNetProfit =
+    hasKnownMyStarsCost &&
+    typeof order.netProfitUsdCents === 'number' &&
+    Number.isFinite(order.netProfitUsdCents);
+
+  const actualPaymentLine = (() => {
+    if (!payment) return '';
+    const amountStr =
+      payment.verifiedAmountStr ||
+      payment.actualAmountStr ||
+      payment.expectedAmountStr;
+    const currencyCode = payment.verifiedCurrency || payment.currency;
+    const networkCode = payment.verifiedNetwork || payment.network;
+    if (!amountStr || !currencyCode) return '';
+    const ratePart =
+      payment.exchangeRateUsdStr && payment.exchangeRateUsdStr !== '1'
+        ? ` (курс: <code>1 USD = ${escapeHtml(payment.exchangeRateUsdStr)} ${escapeHtml(currencyCode)}</code>)`
+        : '';
+    return `🧾 Факт оплаты: <code>${escapeHtml(amountStr)} ${escapeHtml(currencyCode)}</code>${
+      networkCode ? ` [${escapeHtml(networkCode)}]` : ''
+    }${ratePart}`;
+  })();
+
+  const isPaidOrder =
+    order.paymentStatus === 'paid' ||
+    order.paymentStatus === 'processing' ||
+    order.paymentStatus === 'completed';
+
+  const pnlLine =
+    order.mystarsCurrency || isPaidOrder
+      ? [
+          `📊 Учёт P&L${
+            order.mystarsCurrency
+              ? ` (<code>${escapeHtml(order.mystarsCurrency)}</code>)`
+              : ''
+          }:`,
+          `Выручка: <code>${formatUsdCents(grossRevenueCents)}</code>`,
+          `Комиссия платежа: <code>${formatUsdCents(providerFeeCents)}</code>`,
+          hasKnownMyStarsCost
+            ? `Себестоимость MyStars: <code>${formatUsdCents(order.mystarsCostUsdCents!)}</code>`
+            : 'Себестоимость MyStars: <i>неизвестна</i>',
+          serviceFeeCents > 0
+            ? `Сервисный сбор: <code>${formatUsdCents(serviceFeeCents)}</code>`
+            : '',
+          hasKnownNetProfit
+            ? `Прибыль: <code>${formatUsdCents(order.netProfitUsdCents!)}</code>`
+            : 'Прибыль: <i>ожидает расчёта себестоимости MyStars</i>',
+        ]
+          .filter(Boolean)
+          .join(' | ')
+      : '';
+
   return [
     `${oe('orderDetail')} <b>Заказ #${escapeHtml(order.orderId)}</b>`,
     `${oe('profile')} Покупатель: <code>${order.userTelegramId}</code>${
@@ -856,6 +919,7 @@ export function formatAdminOrderCard(order: Order): string {
     `${oe('catalog')} Товар: ${escapeHtml(order.productName)} (x${order.quantity})`,
     `${oe('topup')} Оплата: ${formatOrderPaymentMethodLabel(order)}`,
     `${oe('amount')} Сумма: <code>${formatOrderAmountLabel(order)}</code>`,
+    actualPaymentLine,
     `📌 Оплата: ${ORDER_STATUS_LABELS[order.paymentStatus]}`,
     `🚚 Выдача: ${ORDER_STATUS_LABELS[order.fulfillmentStatus]}${
       order.fulfillmentProvider
@@ -876,8 +940,8 @@ export function formatAdminOrderCard(order: Order): string {
       : '',
     order.mystarsWholesaleCostUsdt
       ? `💵 Себестоимость MyStars: <code>${escapeHtml(order.mystarsWholesaleCostUsdt)} USDT</code>${
-          order.mystarsCostUsdCents !== undefined
-            ? ` (~<code>${formatUsdCents(order.mystarsCostUsdCents)}</code>)`
+          hasKnownMyStarsCost
+            ? ` (~<code>${formatUsdCents(order.mystarsCostUsdCents!)}</code>)`
             : ''
         }`
       : '',
@@ -925,13 +989,7 @@ export function formatAdminOrderCard(order: Order): string {
     order.mystarsLastPollError
       ? `${oe('warning')} Ошибка polling MyStars: <code>${escapeHtml(order.mystarsLastPollError)}</code>`
       : '',
-    order.mystarsCurrency
-      ? `📊 Учёт MyStars: <code>${escapeHtml(order.mystarsCurrency)}</code> | Выручка: <code>${formatUsdCents(order.grossRevenueUsdCents ?? order.totalPriceUsdCents ?? order.totalPrice)}</code>${
-          order.netProfitUsdCents !== undefined
-            ? ` | Прибыль: <code>${formatUsdCents(order.netProfitUsdCents)}</code>`
-            : ''
-        }`
-      : '',
+    pnlLine,
     order.awaitingKeyStock
       ? `${oe('warning')} Ожидание ключей на складе`
       : '',
@@ -1140,7 +1198,12 @@ export function formatAdminStatsMessage(params: {
   completedOrdersCount: number;
   pendingOrdersCount: number;
   refundedOrdersCount: number;
+  failedOrdersCount?: number;
   totalUsdRevenueCents?: number;
+  totalProviderFeesCents?: number;
+  totalMyStarsCostCents?: number;
+  totalNetProfitCents?: number;
+  ordersWithKnownProfitCount?: number;
   totalStarsRevenue?: number;
   totalProducts: number;
   activeProducts: number;
@@ -1174,13 +1237,26 @@ export function formatAdminStatsMessage(params: {
       ? formatUsdCents(params.totalTopUpFeesCents)
       : formatUsd(params.totalTopUpFees ?? 0);
 
+  const failedSegment =
+    params.failedOrdersCount !== undefined
+      ? `, проблемные: ${params.failedOrdersCount}`
+      : '';
+
+  const pnlSummaryLine =
+    params.totalMyStarsCostCents !== undefined ||
+    params.totalNetProfitCents !== undefined ||
+    params.totalProviderFeesCents !== undefined
+      ? `📊 P&L заказов: себестоимость MyStars: <code>${formatUsdCents(params.totalMyStarsCostCents ?? 0)}</code> | комиссии оплаты: <code>${formatUsdCents(params.totalProviderFeesCents ?? 0)}</code> | чистая прибыль (${params.ordersWithKnownProfitCount ?? 0} зак.): <code>${formatUsdCents(params.totalNetProfitCents ?? 0)}</code>`
+      : '';
+
   return [
     `${oe('stats')} <b>Статистика QuizyStars</b>`,
     '',
     `${oe('users')} Пользователей: ${params.totalUsers} (блок: ${params.blockedUsers})`,
     `${oe('catalog')} Товаров: ${params.totalProducts} (активны: ${params.activeProducts})`,
-    `${oe('orders')} Заказов: ${params.totalOrders} (ожидают: ${params.pendingOrdersCount}, оплачены: ${params.paidOrdersCount}, выполнены: ${params.completedOrdersCount}, возвраты: ${params.refundedOrdersCount})`,
+    `${oe('orders')} Заказов: ${params.totalOrders} (ожидают: ${params.pendingOrdersCount}, к выдаче: ${params.paidOrdersCount}, выполнены: ${params.completedOrdersCount}, возвраты: ${params.refundedOrdersCount}${failedSegment})`,
     `${oe('amount')} Выручка заказов (USD): <code>${formatUsdCents(usdRevCents)}</code>`,
+    pnlSummaryLine,
     params.totalTopUpsCount !== undefined
       ? `${oe('topup')} Пополнения (USD): ${params.totalTopUpsCount} (оплачено: ${params.paidTopUpsCount ?? 0}, зачислено: <code>${creditedText}</code>, комиссии: <code>${feesText}</code>)`
       : '',
